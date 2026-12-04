@@ -1,5 +1,5 @@
-# Open types: a type assertion or a declared return that names a parametric concrete type without its parameters
-# leaves the value abstract, so every read of it dispatches at run time
+# Open types: an assertion naming a parametric concrete type without its parameters leaves the value abstract, and a
+# declared return naming a Base container or record without them leaves what it holds undeclared
 
 """Configured through `gate(...; checks)`. A type assertion `x::T` in a method body where `T` names, in the module the code sits in, a parametric concrete type written without its parameters (a `UnionAll` over a type that is not abstract), as `fetch(task)::Wrapper` does for `struct Wrapper{M}`, or `::Vector`, or an existential `where` assertion over a concrete parametric type or `@NamedTuple`: the asserted value stays abstract though a concrete type was meant. An abstract type, `::AbstractVector` or `::Type`, is a deliberate choice and no finding. An argument, a field, a `local` or `global` line and an assignment's typed target declare a type rather than assert one, and a name that resolves to no type, or to a local, is no finding"""
 struct OpenAssertions <: Check end
@@ -8,7 +8,7 @@ kinds(::OpenAssertions) = (:open_assertion => :advisory,)
 
 run(::OpenAssertions, ctx) = check_open_assertions(ctx.index, ctx.root)
 
-"""Runs in `CHECKS`. A method's declared return type `f(x)::T` where `T` names, in the module the method sits in, a parametric concrete type without its parameters, alone or as a member of a `Union`, as `::Wrapper`, `::Vector` or `::NamedTuple{(:a, :b)}` do, or an existential `where` type over one: callers receive an abstract value though the method states a return. An abstract type is a deliberate choice and no finding, and so is a type the method's own `where` variables close"""
+"""Runs in `CHECKS`. A method's declared return type `f(x)::T` where `T` names, in the module the method sits in, a Base or Core container or record without its parameters, alone, as a member of a `Union` or under an existential `where`, as `::Vector`, `::Dict` or `::NamedTuple{(:a, :b)}` do: the declaration states the container but not what it holds, so a reader of the result learns nothing of its contents. A package's own parametric struct named without its parameters declares the struct, as generic code does, and is no finding; an abstract type is a deliberate choice, and a type the method's own `where` variables or arguments close is closed"""
 struct OpenReturns <: Check end
 
 kinds(::OpenReturns) = (:open_return => :advisory,)
@@ -141,15 +141,17 @@ function body_mentions_var(body::JS.SyntaxNode, vars::Set{Symbol})
     subtree_mentions_var(body, vars)
 end
 
+# The type name a `where` body applies, `Wrapper` in `Wrapper{M}`; the body itself when it applies none
+function where_body_head(body::JS.SyntaxNode)
+    JS.kind(body) == K"curly" || return body
+    children = child_nodes(body)
+    child_count(children) >= 1 ? first(children) : body
+end
+
 # Whether a `where` body heads a concrete parametric type or `@NamedTuple` unshadowed by a local
 function is_concrete_where_body(scan::FileScan, home::Module, body::JS.SyntaxNode, vars::Set{Symbol})
     is_namedtuple_macro(body) && return true
-    head = body
-    if JS.kind(body) == K"curly"
-        children = child_nodes(body)
-        child_count(children) >= 1 || return false
-        head = first(children)
-    end
+    head = where_body_head(body)
     root_ident = path_root(head)
     root_name = node_symbol(root_ident)
     !isnothing(root_name) && root_name in vars && return false
@@ -206,6 +208,28 @@ function check_open_assertions(index::SourceIndex, root::Module)
     findings
 end
 
+# A container or record Base or Core defines, whose parameters say what it holds
+function is_base_container(@nospecialize(type))
+    body = declared_datatype(type)
+    isnothing(body) && return false
+    owner = Base.moduleroot(parentmodule(body))
+    owner === Base || owner === Core
+end
+
+# The types a declared return leaves open: the head an existential `where` opens, or each open member of the type
+function open_return_heads(scan::FileScan, home::Module, declared::JS.SyntaxNode)
+    is_open_written_type(scan, home, declared) || return Any[]
+    if JS.kind(declared) == K"where"
+        body, _ = strip_where_clauses(declared)
+        is_namedtuple_macro(body) && return Any[NamedTuple]
+        head = where_body_head(body)
+        return Any[written_type(home, head)]
+    end
+    resolved = written_type(home, declared)
+    members = union_members(resolved)
+    filter(is_open_concrete, members)
+end
+
 # Julia reads a return type inside its method, so a name the signature binds closes it
 function open_return_type(scan::FileScan, home::Module, form::JS.SyntaxNode)
     is_method_form(form) || return nothing
@@ -214,7 +238,8 @@ function open_return_type(scan::FileScan, home::Module, form::JS.SyntaxNode)
     isnothing(declared) && return nothing
     bound = Set(sig_argnames(signature))
     subtree_mentions_var(declared, bound) && return nothing
-    is_open_written_type(scan, home, declared) ? declared : nothing
+    heads = open_return_heads(scan, home, declared)
+    any(is_base_container, heads) ? declared : nothing
 end
 
 function check_open_returns(index::SourceIndex, root::Module)
@@ -229,7 +254,7 @@ function check_open_returns(index::SourceIndex, root::Module)
             line = source_line(node)
             text = JS.sourcetext(declared)
             evidence = [:type => collapse_source(text)]
-            detail = "declares a parametric return type without its parameters, so callers receive an abstract value"
+            detail = "declares a Base container or record as its return without what it holds"
             finding = Finding(file.mod, :open_return, file.path, owner, line, detail, evidence)
             push!(findings, finding)
         end

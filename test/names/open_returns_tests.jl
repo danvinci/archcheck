@@ -1,6 +1,5 @@
-# A method's declared return naming a parametric concrete type without its parameters tells callers nothing concrete,
-# so it is a finding; a closed, concrete, abstract or where-bound declaration and an undeclared return are none
-
+# A declared return naming a Base or Core container or record without its parameters states the container but not what
+# it holds, so it is a finding; a package's own parametric struct named bare declares its identity and is none
 const RETURNS = load_package("Returns", """
 include("types.jl")
 include("returns.jl")
@@ -16,48 +15,46 @@ include("returns.jl")
     abstract type Outline{M} end
     """,
     "returns.jl" => """
-    opened(x)::Wrapper = x
-    aliased(x)::Alias = x
     listed(xs)::Vector = xs
     named(x)::NamedTuple{(:a, :b)} = x
     bare_named(x)::NamedTuple = x
-    maybe(x)::Union{Nothing,Wrapper} = x
-    existential(x)::(Wrapper{M} where {M}) = x
-    function long_form(x)::Wrapper
+    maybe(x)::Union{Nothing,Vector} = x
+    keyed(x)::Dict = x
+    existential(xs)::(Vector{T} where {T}) = xs
+    function where_unused(x::T)::Vector where {T}
         x
     end
-    function where_unused(x::T)::Wrapper where {T}
-        x
-    end
-    closed(x)::Wrapper{Int} = x
+    opened(x)::Wrapper = x
+    aliased(x)::Alias = x
+    maybe_wrapped(x)::Union{Nothing,Wrapper} = x
+    wrapped_existential(x)::(Wrapper{M} where {M}) = x
+    closed_list(xs)::Vector{Int} = xs
     concrete(x)::Plain = x
     typed_names(x)::@NamedTuple{a::Int, b::Int} = x
-    function bound(x::M)::Wrapper{M} where {M}
-        Wrapper(x)
+    function bound(xs::Vector{T})::Vector{T} where {T}
+        xs
     end
     outlined(x)::Outline = x
     widened(xs)::AbstractVector = xs
     undeclared(x) = x
-    function shadowed(x, Wrapper)::Wrapper
+    function shadowed(x, Vector)::Vector
         x
     end
     """,
 ])
 
-@testset "a declared return naming a parametric type without its parameters is a finding" begin
+@testset "a declared return naming a Base container without its parameters is a finding, a package's own struct none" begin
     ctx = case_context(RETURNS)
     found = ArchCheck.run(OpenReturns(), ctx)
     rows = evidence_rows(found, :type)
-    @test rows == [(:open_return, "aliased", "Alias"),
-                   (:open_return, "bare_named", "NamedTuple"),
-                   (:open_return, "existential", "Wrapper{M} where {M}"),
+    @test rows == [(:open_return, "bare_named", "NamedTuple"),
+                   (:open_return, "existential", "Vector{T} where {T}"),
+                   (:open_return, "keyed", "Dict"),
                    (:open_return, "listed", "Vector"),
-                   (:open_return, "long_form", "Wrapper"),
-                   (:open_return, "maybe", "Union{Nothing,Wrapper}"),
+                   (:open_return, "maybe", "Union{Nothing,Vector}"),
                    (:open_return, "named", "NamedTuple{(:a, :b)}"),
-                   (:open_return, "opened", "Wrapper"),
-                   (:open_return, "where_unused", "Wrapper")]
-    opened = only(finding for finding in found if finding.symbol == "opened")
-    @test (opened.file, opened.line) == (joinpath("src", "returns.jl"), 1)
+                   (:open_return, "where_unused", "Vector")]
+    listed = only(finding for finding in found if finding.symbol == "listed")
+    @test (listed.file, listed.line) == (joinpath("src", "returns.jl"), 1)
     @test default_severity()[:open_return] === :advisory
 end
