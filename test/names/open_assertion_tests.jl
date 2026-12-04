@@ -45,6 +45,22 @@ include("asserts.jl")
     widened(xs) = first(xs)::AbstractVector
     typed(task) = fetch(task)::Type
     outlined(task) = fetch(task)::Outline
+    where_concrete(task) = fetch(task)::(Wrapper{M} where {M})
+    where_namedtuple(task) = fetch(task)::(@NamedTuple{a::Int, laid::L} where {L})
+    where_bounded(task) = fetch(task)::(Wrapper{M} where {Int <: M <: Real})
+    where_nested(task) = fetch(task)::(Base.Pair{A,B} where A where B)
+    where_shadow_outer(task, ::Type{L}) where {L} = fetch(task)::(Wrapper{L} where {L})
+    where_abstract(task) = fetch(task)::(Outline{M} where {M})
+    where_unused(task) = fetch(task)::(Wrapper{Int} where {M})
+    function where_shadowed_head(task, Wrapper)
+        fetch(task)::(Wrapper{M} where {M})
+    end
+    where_arg(x::(Wrapper{M} where {M})) = x
+    where_returned(x)::(Wrapper{M} where {M}) = x
+    function where_declared(x)
+        local held::(Wrapper{M} where {M}) = x
+        held
+    end
     """,
 ])
 
@@ -56,7 +72,12 @@ include("asserts.jl")
                    (:open_assertion, "each", "Vector"),
                    (:open_assertion, "inner", "Wrapper"),
                    (:open_assertion, "opened", "Wrapper"),
-                   (:open_assertion, "qualified", "Base.Vector")]
+                   (:open_assertion, "qualified", "Base.Vector"),
+                   (:open_assertion, "where_bounded", "Wrapper{M} where {Int <: M <: Real}"),
+                   (:open_assertion, "where_concrete", "Wrapper{M} where {M}"),
+                   (:open_assertion, "where_namedtuple", "@NamedTuple{a::Int, laid::L} where {L}"),
+                   (:open_assertion, "where_nested", "Base.Pair{A,B} where A where B"),
+                   (:open_assertion, "where_shadow_outer", "Wrapper{L} where {L}")]
     opened = only(finding for finding in found if finding.symbol == "opened")
     @test (opened.file, opened.line) == (joinpath("src", "asserts.jl"), 1)
     inner = only(finding for finding in found if finding.symbol == "inner")

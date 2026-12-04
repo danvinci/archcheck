@@ -27,5 +27,8 @@ const CHECKS = (
     CacheKeys(),
     CachedCalls(),
     DerivedReaders(),
+    UndefinedGlobals(),
+    PairwiseConcat(),
+    LiteralTableClones(),
 )
 

@@ -44,6 +44,9 @@ include("checks_generator_tuples.jl")
 include("checks_generator_returns.jl")
 include("checks_named_tuples.jl")
 include("checks_open_assertions.jl")
+include("checks_undefined_globals.jl")
+include("checks_pairwise_concat.jl")
+include("checks_literal_table_clones.jl")
 include("checks_reach.jl")
 include("checks_opt.jl")
 include("checks_derived.jl")
@@ -70,6 +73,7 @@ export CallerAllowlist, Independent, ReaderSet, InferredCalls, OptAnalysis, OptE
 export UnreachedMethods, UnreadWaits, UntypedTaskResults, UntypedParses
 export UntypedValues, GeneratorTuples, GeneratorReturns, NamedTupleCrossings, OpenAssertions
 export OwnTypeMethods, ImportAllowlist, TakerAllowlist, HolderAllowlist
+export UndefinedGlobals, PairwiseConcat, LiteralTableClones
 export Derived, PriorRun
 export SourceIndex, FileNode, FileScan, MethodSite, CallSite, MethodGraph
 export Observation

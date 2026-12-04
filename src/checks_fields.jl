@@ -300,5 +300,5 @@ function check_foreign_fields(index::SourceIndex, mods)
     steps = Lockable(IterateSteps())
     shared = (; by_key, key_of, structs, inferred, steps)
     per_file = ordered_results(file_foreign_fields, Vector{Finding}, index.files, shared)
-    reduce(vcat, per_file; init = Finding[])
+    foldl(append!, per_file; init = Finding[])
 end
