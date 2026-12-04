@@ -156,11 +156,17 @@ function record_read!(state, scope, node)
     children = child_nodes(node)
     receiver = first(children)
     member = last(children)
-    typed = receiver_type(state, scope, receiver)
-    isnothing(typed) && return
+    outcome = receiver_type(state, scope, receiver)
+    isnothing(outcome) && return
     line = source_line(node)
     written = JS.sourcetext(receiver)
-    push!(state.reads, FieldRead(typed, member.val, line, written))
+    if outcome isa UndeclaredCall
+        text = String(written)
+        read = UndeclaredRead(outcome.callee, outcome.methods, member.val, line, text)
+        push!(state.undeclared, read)
+        return
+    end
+    push!(state.reads, FieldRead(outcome, member.val, line, written))
 end
 
 function walk_field!(state, scope, node)
@@ -205,9 +211,16 @@ function walk_field_reads!(state, scope, node)
     walk_children!(state, scope, node)
 end
 
-# Every field read in a parsed file on a receiver the scan types, in the module's namespace.
-function field_reads(file::FileNode, mod::Module, inferred::Lockable{InferredTypes}, steps::Lockable{IterateSteps})
-    state = ReadState(mod, file.scan, FieldRead[], inferred, steps)
+# Every field read in a parsed file on a typed receiver or an undeclared package call, in the module's namespace
+function field_reads(
+    file::FileNode,
+    mod::Module,
+    project::Set{Module},
+    inferred::Lockable{InferredTypes},
+    declared::Lockable{DeclaredTypes},
+    steps::Lockable{IterateSteps},
+)
+    state = ReadState(mod, file.scan, project, FieldRead[], UndeclaredRead[], inferred, declared, steps)
     scope = ScopeTypes()
     walk_field_reads!(state, scope, file.tree)
     state
@@ -265,23 +278,79 @@ function is_foreign_abstract_read(structs, @nospecialize(annotation), field, rea
     declarers > 0
 end
 
-# One file's foreign reads. `shared` holds the package's modules by key, their keys by module, its concrete structs,
-# and the run's inference answers, which files read on tasks of their own share behind each table's lock
-function file_foreign_fields(file::FileNode, shared)
-    (; by_key, key_of, structs, inferred, steps) = shared
+# Whether another module in the package owns at least one concrete struct
+function has_foreign_structs(structs, reader::Symbol, key_of)
+    for body in structs
+        owner = get(key_of, parentmodule(body), nothing)
+        !isnothing(owner) && owner != reader && return true
+    end
+    false
+end
+
+# Shared tables for one run over the package's modules
+struct ReadShared{I,D,S}
+    by_key::Dict{Symbol,Module}      # module key to loaded module
+    key_of::Dict{Module,Symbol}      # loaded module to module key
+    project::Set{Module}             # loaded modules of the package
+    structs::Base.IdSet{DataType}    # concrete structs the package defines
+    recorded::RecordedPaths          # repo-relative file paths for loaded methods
+    inferred::I                      # outside-function inference cache behind its lock
+    declared::D                      # package-function declared-return cache behind its lock
+    steps::S                         # iterate-step inference cache behind its lock
+end
+
+function read_shared(mods, recorded::RecordedPaths)
+    by_key = Dict(module_key(M) => M for M in mods)
+    key_of = Dict(M => module_key(M) for M in mods)
+    project = Set{Module}(mods)
+    structs = package_structs(mods)
+    inferred = Lockable(InferredTypes())
+    declared = Lockable(DeclaredTypes())
+    steps = Lockable(IterateSteps())
+    ReadShared(by_key, key_of, project, structs, recorded, inferred, declared, steps)
+end
+
+# Earliest defining site among a call's undeclared matching methods, ordered by repo-relative path and line
+function first_undeclared_site(matching::Vector{Method}, recorded::RecordedPaths)
+    sites = [method_site(method, recorded) for method in matching]
+    path, line = minimum(sites)
+    (file = path, line = line)
+end
+
+# A field read on a value an undeclared package method may return
+function undeclared_finding(file::FileNode, access::UndeclaredRead, recorded::RecordedPaths)
+    site = first_undeclared_site(access.methods, recorded)
+    symbol = "$(access.callee).$(access.field)"
+    detail = "reads a field on a receiver from a package function with an undeclared return type"
+    evidence = Pair{Symbol,String}[
+        :callee => access.callee,
+        :method_file => site.file,
+        :method_line => string(site.line),
+        :receiver => access.receiver,
+    ]
+    Finding(file.mod, :undeclared_return, file.path, symbol, access.line, detail, evidence)
+end
+
+# One file's foreign reads, and its reads on values undeclared package methods return, from one walk
+function file_foreign_fields(file::FileNode, shared::ReadShared)
     found = Finding[]
-    M = get(by_key, file.mod, nothing)
+    M = get(shared.by_key, file.mod, nothing)
     isnothing(M) && return found
-    reads = field_reads(file, M, inferred, steps).reads
+    has_foreign_structs(shared.structs, file.mod, shared.key_of) || return found
+    state = field_reads(file, M, shared.project, shared.inferred, shared.declared, shared.steps)
+    for access in state.undeclared
+        push!(found, undeclared_finding(file, access, shared.recorded))
+    end
+    reads = state.reads
     # a read through a Union reads the field on each member
     for access in reads, member in union_members(access.type)
         S = declared_datatype(member)
         isnothing(S) && continue
         is_abstract_read = isabstracttype(S)
-        if is_abstract_read && !is_foreign_abstract_read(structs, member, access.field, file.mod, key_of)
+        if is_abstract_read && !is_foreign_abstract_read(shared.structs, member, access.field, file.mod, shared.key_of)
             continue
         end
-        owner = get(key_of, parentmodule(S), nothing)
+        owner = get(shared.key_of, parentmodule(S), nothing)
         (isnothing(owner) || owner == file.mod || is_open_read(S, access.field)) && continue
         symbol = "$owner.$(nameof(S)).$(access.field)"
         detail = "reads a field of a struct another module owns"
@@ -291,14 +360,9 @@ function file_foreign_fields(file::FileNode, shared)
     found
 end
 
-# Each file read on its own task: inference, which types most receivers, runs side by side, each question asked once
-function check_foreign_fields(index::SourceIndex, mods)
-    by_key = Dict(module_key(M) => M for M in mods)
-    key_of = Dict(M => module_key(M) for M in mods)
-    structs = package_structs(mods)
-    inferred = Lockable(InferredTypes())
-    steps = Lockable(IterateSteps())
-    shared = (; by_key, key_of, structs, inferred, steps)
+# Each file read on its own task, sharing declared-return and outside-inference caches behind locks
+function check_foreign_fields(index::SourceIndex, mods, recorded::RecordedPaths)
+    shared = read_shared(mods, recorded)
     per_file = ordered_results(file_foreign_fields, Vector{Finding}, index.files, shared)
     foldl(append!, per_file; init = Finding[])
 end

@@ -214,7 +214,7 @@ end
 struct DeclaredModules <: Check end
 """Configured through `gate(...; checks)` by a package that holds its modules apart. A method is added to a function another of its modules owns and leaves unmarked public or undocumented."""
 struct DeclaredExtensions <: Check end
-"""Runs in `CHECKS`. Code reads a field of a struct another module owns."""
+"""Runs in `CHECKS`. Code reads a field of a struct another module owns (`foreign_field`), or reads a field on a value a package function returns when a method the call can match declares no return type (`undeclared_return`): a package function's declared return types its result, and the compiler is asked only about functions outside the package"""
 struct ForeignFields <: Check end
 """Runs in `CHECKS`. A runtime type test on a method's own parameter picks a path."""
 struct TypeBranches <: Check end
@@ -304,8 +304,9 @@ function run(::DeclaredExtensions, ctx)
 end
 kinds(::DeclaredExtensions) = (:private_extension => :error,)
 
-run(::ForeignFields, ctx) = check_foreign_fields(ctx.index, ctx.mods)
-kinds(::ForeignFields) = (:foreign_field => :advisory,)
+# One walk types every field read, so both kinds come from it
+run(::ForeignFields, ctx) = check_foreign_fields(ctx.index, ctx.mods, ctx.recorded)
+kinds(::ForeignFields) = (:foreign_field => :advisory, :undeclared_return => :advisory)
 
 run(::TypeBranches, ctx) = check_type_branches(ctx.index, ctx.defined, ctx.recorded)
 kinds(::TypeBranches) = (:type_branch => :advisory,)

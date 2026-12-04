@@ -93,7 +93,7 @@ end
 @testset "a field read on another module's struct is a finding" begin
     ctx = Context(Nested)
     found = ArchCheck.run(ForeignFields(), ctx)
-    reads = Set((string(finding.mod), finding.symbol) for finding in found)
+    reads = Set((string(finding.mod), finding.symbol) for finding in found if finding.kind === :foreign_field)
     @test reads == Set([
         ("Hi", "Low.Span.hi"),
         ("Hi", "Low.Mark.at"),
@@ -139,6 +139,7 @@ end
     ])
     abstract_ctx = case_context(abstract_read)
     abstract_found = ArchCheck.run(ForeignFields(), abstract_ctx)
-    abstract_rows = [(string(finding.mod), finding.symbol, ev(finding, :declared)) for finding in abstract_found]
+    abstract_reads = filter(finding -> finding.kind === :foreign_field, abstract_found)
+    abstract_rows = [(string(finding.mod), finding.symbol, ev(finding, :declared)) for finding in abstract_reads]
     @test abstract_rows == [("Side", "AbstractRead.Plate.gauge", "abstract")]
 end

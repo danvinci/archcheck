@@ -158,6 +158,10 @@ function matching_methods(@nospecialize(signature))
     Base._methods_by_ftype(signature, -1, world)::Vector{Any}
 end
 
+"""Whether dispatch prefers a method of signature `a` over one of signature `b` where both match. `Base.morespecific`
+asks Julia's own specificity order and creates no method instance"""
+is_more_specific(@nospecialize(a), @nospecialize(b)) = Base.morespecific(a, b)
+
 """The method instance of calling `func` with arguments of type `argtypes` in the current world; nothing when no
 method matches. `Base.method_instance` specializes the method the call would pick."""
 method_instance_at(func, @nospecialize(argtypes)) = Base.method_instance(func, argtypes)
