@@ -21,13 +21,14 @@ method_instances(method::Method) = Base.specializations(method)
 type) with a leading `#`; a written identifier holds one only through `var"#..."`."""
 is_generated_name(name::Symbol) = startswith(string(name), "#")
 
-"""The name a source wrote for a binding lowering made: a keyword body of `f` is named `#f#N`, so the written name is
-the first `#`-separated segment. A written name comes back as it is."""
+"""The written name before lowering's `#` and `@` suffixes: `#f#kw_body#N`, `#f@generator##N` and `#f##N` name `f`"""
 function written_name(name::Symbol)
     text = string(name)
     is_generated_name(name) || return text
     parts = split(text, "#"; keepempty = false)
-    isempty(parts) ? text : String(first(parts))
+    isempty(parts) && return text
+    segment = first(parts)
+    String(first(split(segment, "@")))
 end
 
 """Whether a function type belongs to a function lowering made: Julia names a function's type `#` and the function's
@@ -211,11 +212,11 @@ function body_function(method::Method)
     Base.bodyfunction(method)
 end
 
-# A keyword body is the function lowering names `#name#N`. Julia 1.14 records no flag for it. `bodyfunction`
+# A keyword body is the function lowering names `#name#kw_body#N`. Julia 1.14 records no flag for it. `bodyfunction`
 # points from the written method to that function, so the body is known by this name.
-const KEYWORD_BODY = r"^#[^#]+#[0-9]+$"
+const KEYWORD_BODY = r"^#[^#]+#kw_body#[0-9]+$"
 
-"""Whether a function or method name is a keyword body lowering built: `#name#N`."""
+"""Whether a function or method name is a keyword body lowering built, `#name#kw_body#N`"""
 is_keyword_body_name(name::Symbol) = occursin(KEYWORD_BODY, string(name))
 
 is_keyword_body(method::Method) = is_keyword_body_name(method.name)
@@ -253,7 +254,7 @@ end
 build machine's path; `Base.fixup_stdlib_path` maps them to this installation."""
 function recorded_path(file, repo)
     local_path = Base.fixup_stdlib_path(string(file))
-    # Code evaluated without line information records `none`, which names no file.
+    # Code evaluated with a line but no file records `none`, which names no file
     isabspath(local_path) || return local_path
     relpath(local_path, repo)
 end

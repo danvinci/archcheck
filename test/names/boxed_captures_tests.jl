@@ -57,7 +57,7 @@ const BOXED_REACH = load_package("BoxedReach", """
                 (:Inner, "own")]
     @test rows == expected
     unlocated = only(f for f in found if f.symbol == "unlocated")
-    @test unlocated.file == "none"
+    @test unlocated.file == ""
     generated = only(f for f in found if f.symbol == "zeros_of")
     @test (generated.file, generated.line) == ("src/BoxedReach.jl", 20)
     @test ev(generated, :runs_at) == "compile time"

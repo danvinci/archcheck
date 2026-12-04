@@ -15,8 +15,8 @@ function count_boxes(method::Method)
 end
 
 # The function whose body runs at compile time to write a `@generated` method's code; nothing for a generator
-# Julia's lowering did not write.
-generator_function(stub::Core.GeneratedFunctionStub) = stub.gen
+# Julia's lowering did not write. Syntax lowering writes `Base.SyntaxGeneratedFunctionStub`, holding it in `gen` too
+generator_function(stub::Union{Core.GeneratedFunctionStub,Base.SyntaxGeneratedFunctionStub}) = stub.gen
 generator_function(@nospecialize(::Any)) = nothing
 
 # Each generator function among the defined methods, keyed to the `@generated` method it writes code for.
