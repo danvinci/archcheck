@@ -53,10 +53,10 @@ Base.@nospecializeinfer function run_gate(pkg::Module, src::String, entry_dirs::
         observed, census = observe(workload, parsed)
         unwalked = Context(parsed; observed, census)
     end
-    ctx = Base.invokelatest(with_method_graph, unwalked, entries)
-    walked_findings = Base.invokelatest(run_checks, ctx, walking)
+    ctx = Base.invokelatest(with_method_graph, unwalked, entries)::typeof(unwalked)
+    walked_findings = Base.invokelatest(run_checks, ctx, walking)::Vector{Finding}
     append!(findings, walked_findings)
-    observed_findings = Base.invokelatest(run_checks, ctx, observing)
+    observed_findings = Base.invokelatest(run_checks, ctx, observing)::Vector{Finding}
     append!(findings, observed_findings)
 
     mkpath(dirname(report_path))

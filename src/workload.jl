@@ -163,6 +163,12 @@ function finish_methods(defined, foreign, nested, project)
     MethodCensus(defined, added, nested)
 end
 
+struct RunMethods
+    census::MethodCensus                              # live methods read in this walk
+    specializations::Base.IdSet{Core.MethodInstance}  # package specializations compiled so far
+    reached::Set{Method}                              # live methods compiled by the run
+end
+
 # What the package defines and what it has compiled, from one walk. Read before the method graph's walk, whose
 # specializations would count too.
 function read_run_methods(modules)
@@ -179,7 +185,7 @@ function read_run_methods(modules)
     end
     census = finish_methods(defined, foreign, nested, project)
     credit_typed_constructors!(reached, census.defined, project)
-    (census = census, specializations = specializations, reached = reached)
+    RunMethods(census, specializations, reached)
 end
 
 function defined_callable(method::Method)
@@ -213,7 +219,7 @@ function observe(workload, ctx)
     modules = package_modules(ctx)
     elapsed = @elapsed workload()
     # The workload can define methods after the caller's world began, so the table is read in the latest one.
-    table = Base.invokelatest(read_run_methods, modules)
+    table = Base.invokelatest(read_run_methods, modules)::RunMethods
     observed = Observation(table.reached, table.specializations, elapsed)
     (observed, table.census)
 end
