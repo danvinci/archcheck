@@ -119,6 +119,11 @@ function read_report(text::String)
     JSON.parse(text)
 end
 
+# untyped_invokelatest: an invokelatest call read with no asserted type returns Any
+function call_latest(value::Int)
+    Base.invokelatest(identity, value)
+end
+
 # generator_tuple: a Tuple whose length only the run knows
 function counted_steps(n::Int)
     Tuple(step for step in 1:n)
