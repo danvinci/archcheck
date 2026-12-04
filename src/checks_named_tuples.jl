@@ -238,24 +238,14 @@ function qualified_reads(index::SourceIndex)
     reads
 end
 
-# An allowed pair at which no method hands back a named tuple literal; a file the index lacks is cited under the
-# package's own module
-function stale_crossing_allowance(index::SourceIndex, root::Module, pair)
-    path, name = pair
-    held = findfirst(file -> file.path == path, index.files)
-    mod = isnothing(held) ? nameof(root) : index.files[held].mod
-    symbol = string(name)
-    detail = symbol * " is allowed to hand back a named tuple and hands back none"
-    Finding(mod, :stale_allowance, path, symbol, 0, detail)
-end
-
 function check_named_tuple_crossings(index::SourceIndex, root::Module, allowed::Vector{Tuple{String,Symbol}})
     producers = named_tuple_producers(index)
     handing = Set((producer.path, producer.name) for producer in producers)
     findings = Finding[]
     for pair in allowed
         pair in handing && continue
-        stale = stale_crossing_allowance(index, root, pair)
+        detail = string(pair[2]) * " is allowed to hand back a named tuple and hands back none"
+        stale = stale_finding(index, root, pair, detail, Pair{Symbol,String}[])
         push!(findings, stale)
     end
     qualified = qualified_reads(index)

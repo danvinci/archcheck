@@ -1,17 +1,15 @@
 # Which names are local to a child, and each method body a piece of code writes. The walk that reads them lives
 # beside this.
 
+# A scope whose assignments stay local, so a name assigned inside binds nothing in the module
+function is_local_scope(kind)
+    kind == K"let" || kind == K"for" || kind == K"while" || kind == K"try" ||
+        kind == K"comprehension" || kind == K"generator" || kind == K"->" || kind == K"do"
+end
+
 function is_nested_scope(node)
     kind = JS.kind(node)
-    kind == K"->" && return true
-    kind == K"do" && return true
-    kind == K"let" && return true
-    kind == K"for" && return true
-    kind == K"while" && return true
-    kind == K"try" && return true
-    kind == K"generator" && return true
-    kind == K"comprehension" && return true
-    is_method_form(node)
+    is_local_scope(kind) || is_method_form(node)
 end
 
 # `@eval`, bare or qualified: its code runs at the module's global scope.

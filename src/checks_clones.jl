@@ -1,9 +1,12 @@
 # Expression clones: one syntax tree, locals renamed in order of appearance.
 
-"""Runs in `CHECKS`. The same expression, with locals renamed in order of appearance, is written in two or more methods."""
+"""Runs in `CHECKS`. The same expression (`min_nodes` or more syntax nodes) or contiguous run of statements inside a block (`min_block_nodes` or more syntax nodes), with locals renamed in order of appearance, is written in two or more methods"""
 Base.@kwdef struct ExpressionClones <: Check
-    min_nodes::Int = 20   # smallest subtree that can form a group, in syntax nodes
+    min_nodes::Int = 20         # smallest subtree that can form a group, in syntax nodes
+    min_block_nodes::Int = 40   # smallest contiguous statement slice inside a block, in syntax nodes
 end
+
+ExpressionClones(min_nodes::Int) = ExpressionClones(min_nodes, 40)
 
 kinds(::ExpressionClones) = (:expression_clone => :advisory,)
 
@@ -20,8 +23,10 @@ struct CloneSite
     mod::Symbol         # module that owns the file
     method::Symbol      # enclosing method name
     method_line::Int    # source line where the method starts
-    line::Int           # source line of this subtree
+    line::Int           # source line of this subtree or first statement in the slice
     path::Vector{Int}   # child indices down from the method body
+    first_stmt::Int     # 0 for a single subtree; first child index for a block slice
+    last_stmt::Int      # 0 for a single subtree; last child index for a block slice
 end
 
 struct CloneGroup
@@ -152,10 +157,10 @@ function digest_of(node, scan)
     CloneDigest(state.primary, state.secondary, state.nodes)
 end
 
-function push_site!(grouped, digest, method, node, path)
+function push_site!(grouped, digest, method, node, path, first_stmt, last_stmt)
     line = source_line(node)
     owned = copy(path)
-    site = CloneSite(method.file, method.mod, method.name, method.line, line, owned)
+    site = CloneSite(method.file, method.mod, method.name, method.line, line, owned, first_stmt, last_stmt)
     push!(get!(Vector{CloneSite}, grouped, digest), site)
 end
 
@@ -164,16 +169,43 @@ struct SiteWalk
     grouped::Dict{CloneDigest,Vector{CloneSite}}   # digest -> the places it occurs, across every method
     method::MethodBody                             # the method being walked
     min_nodes::Int                                 # smallest subtree digested, in syntax nodes
+    min_block_nodes::Int                           # smallest contiguous block slice digested, in syntax nodes
     sizes::SubtreeSizes                            # syntax nodes under each node of the body
     scan::FileScan                                 # the index record of the code holding the method
 end
 
+# Contiguous slices of two or more statements inside one block, digested incrementally from each starting statement
+function walk_block_slices!(walk::SiteWalk, children, path)
+    total = length(children)
+    total < 2 && return
+    for first_idx in 1:(total - 1)
+        state = empty_mix(walk.scan)
+        absorb!(state, :block_slice)
+        for last_idx in first_idx:total
+            child = children[last_idx]
+            is_method_form(child) && break
+            absorb_tree!(state, child, :value, nothing)
+            last_idx == first_idx && continue
+            state.nodes < walk.min_block_nodes && continue
+            digest = CloneDigest(state.primary, state.secondary, state.nodes)
+            push_site!(walk.grouped, digest, walk.method, children[first_idx], path, first_idx, last_idx)
+        end
+    end
+end
+
 function walk_sites!(walk::SiteWalk, node, path)
-    walk.sizes[node] < walk.min_nodes && return
-    digest = digest_of(node, walk.scan)
-    push_site!(walk.grouped, digest, walk.method, node, path)
+    size = walk.sizes[node]
+    floor_nodes = min(walk.min_nodes, walk.min_block_nodes)
+    size < floor_nodes && return
+    if size >= walk.min_nodes
+        digest = digest_of(node, walk.scan)
+        push_site!(walk.grouped, digest, walk.method, node, path, 0, 0)
+    end
     children = child_nodes(node)
     isnothing(children) && return
+    if JS.kind(node) == K"block" && size >= walk.min_block_nodes
+        walk_block_slices!(walk, children, path)
+    end
     for index in eachindex(children)
         child = children[index]
         is_method_form(child) && continue
@@ -185,8 +217,11 @@ end
 
 site_place(places, site) = get(places, (site.mod, site.file), Int[])
 
-# A site's place in the load: its file's place, then its line and its path down the method body.
-site_key(places, site) = (place = site_place(places, site), line = site.line, path = site.path)
+# A site's place in the load: its file's place, then its line, path and slice span down the method body
+function site_key(places, site)
+    (place = site_place(places, site), line = site.line, path = site.path,
+     first_stmt = site.first_stmt, last_stmt = site.last_stmt)
+end
 
 sort_sites(sites, places) = sort(sites; by = site -> site_key(places, site))
 
@@ -219,11 +254,20 @@ function is_path_prefix(outer, inner)
     true
 end
 
-function site_inside(inner, outer)
+function site_inside(inner::CloneSite, outer::CloneSite)
     inner.file == outer.file || return false
     inner.method === outer.method || return false
     inner.method_line == outer.method_line || return false
-    is_path_prefix(outer.path, inner.path)
+    if outer.first_stmt == 0
+        outer.path == inner.path && return inner.first_stmt > 0
+        return is_path_prefix(outer.path, inner.path)
+    end
+    if inner.first_stmt > 0 && outer.path == inner.path
+        return outer.first_stmt <= inner.first_stmt && inner.last_stmt <= outer.last_stmt
+    end
+    is_path_prefix(outer.path, inner.path) || return false
+    child_index = inner.path[length(outer.path) + 1]
+    outer.first_stmt <= child_index <= outer.last_stmt
 end
 
 function site_covered(site, kept)
@@ -267,7 +311,8 @@ function clone_finding(group)
     first_site = first(ranked)
     labels = joined_labels(keys)
     seen = length(keys)
-    detail = "the same expression is written in " * string(seen) * " methods"
+    noun = first_site.first_stmt > 0 ? "statement sequence" : "expression"
+    detail = "the same " * noun * " is written in " * string(seen) * " methods"
     nodes = string(group.nodes)
     site_count = string(length(ranked))
     evidence = Pair{Symbol,String}[
@@ -279,14 +324,14 @@ function clone_finding(group)
     Finding(first_site.mod, :expression_clone, first_site.file, symbol, first_site.line, detail, evidence)
 end
 
-function expression_clone_findings(index, min_nodes)
+function expression_clone_findings(index, min_nodes, min_block_nodes)
     grouped = Dict{CloneDigest,Vector{CloneSite}}()
     places = load_places(index)
     for file in index.files
         for method in file.bodies
             sizes = SubtreeSizes()
             count_nodes!(sizes, method.body)
-            walk = SiteWalk(grouped, method, min_nodes, sizes, file.scan)
+            walk = SiteWalk(grouped, method, min_nodes, min_block_nodes, sizes, file.scan)
             walk_sites!(walk, method.body, Int[])
         end
     end
@@ -299,5 +344,5 @@ function expression_clone_findings(index, min_nodes)
 end
 
 function run(check::ExpressionClones, ctx)
-    expression_clone_findings(ctx.index, check.min_nodes)
+    expression_clone_findings(ctx.index, check.min_nodes, check.min_block_nodes)
 end

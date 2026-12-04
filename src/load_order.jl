@@ -31,19 +31,6 @@ function step_before(load::CodeLoad, byte::Integer)
     found
 end
 
-# A scope whose assignments stay local, so a name assigned inside binds nothing in the module.
-function is_local_scope(kind)
-    kind == K"let" && return true
-    kind == K"for" && return true
-    kind == K"while" && return true
-    kind == K"try" && return true
-    kind == K"comprehension" && return true
-    kind == K"generator" && return true
-    kind == K"->" && return true
-    kind == K"do" && return true
-    false
-end
-
 function is_enum_macro(node)
     JS.kind(node) == K"macrocall" || return false
     children = child_nodes(node)

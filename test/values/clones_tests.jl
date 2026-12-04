@@ -197,3 +197,73 @@ end
     found = clone_found(CLONE_ONCE, CLONE_ONCE_NODES)
     @test isempty(found)
 end
+
+function block_slice_found(case, min_nodes, min_block_nodes)
+    ctx = case_context(case)
+    check = ExpressionClones(; min_nodes = min_nodes, min_block_nodes = min_block_nodes)
+    ArchCheck.run(check, ctx)
+end
+
+const CLONE_SEQ_BODY = """
+    step1 = a + 1
+    step2 = step1 * b
+    step3 = step2 - a
+    step4 = step3 + KEEPER
+    step5 = step4 * 3
+    step6 = step5 + b
+"""
+# `body_nodes` includes the enclosing K"block" node itself, so the statement sum is one less
+const CLONE_SEQ_NODES = body_nodes("function f(a, b)\n" * CLONE_SEQ_BODY * "end\n") - 1
+
+const CLONE_SEQ = clone_case("CloneSeq", "seq.jl", """
+function seq_left(x, y)
+    lead = x - 10
+    s1 = x + 1
+    s2 = s1 * y
+    s3 = s2 - x
+    s4 = s3 + KEEPER
+    s5 = s4 * 3
+    s6 = s5 + y
+    s6 + lead
+end
+
+function seq_right(p, q)
+    t1 = p + 1
+    t2 = t1 * q
+    t3 = t2 - p
+    t4 = t3 + KEEPER
+    t5 = t4 * 3
+    t6 = t5 + q
+    t6 * 7
+end
+
+function seq_whole(u, v)
+    w1 = u + 1
+    w2 = w1 * v
+    w3 = w2 - u
+    w4 = w3 + KEEPER
+    w5 = w4 * 3
+    w6 = w5 + v
+end
+
+function seq_altered(m, n)
+    r1 = m + 1
+    r2 = r1 * n
+    r3 = r2 - m
+    r4 = r3 + OTHER
+    r5 = r4 * 3
+    r6 = r5 + n
+    r6
+end
+""")
+
+@testset "contiguous statement slices match across methods and respect min_block_nodes" begin
+    found = block_slice_found(CLONE_SEQ, 20, CLONE_SEQ_NODES)
+    group = only(found)
+    @test group.kind === :expression_clone
+    @test ev(group, :nodes) == string(CLONE_SEQ_NODES)
+    @test ev(group, :methods) == "src/seq.jl:seq_left src/seq.jl:seq_right src/seq.jl:seq_whole"
+    @test occursin("statement sequence", group.detail)
+    above = block_slice_found(CLONE_SEQ, 20, CLONE_SEQ_NODES + 1)
+    @test isempty(above)
+end
