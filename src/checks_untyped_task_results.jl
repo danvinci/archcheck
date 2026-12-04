@@ -7,18 +7,23 @@ kinds(::UntypedTaskResults) = (:untyped_task_result => :advisory,)
 
 run(::UntypedTaskResults, ctx) = check_untyped_task_results(ctx.index, ctx.root)
 
+# The global value a non-operator call or broadcast invokes, or nothing
+function called_global(scan::FileScan, home::Module, node)
+    kind = JS.kind(node)
+    is_call = kind == K"call" || kind == K"dotcall"
+    is_call || return nothing
+    is_operator_call(node) && return nothing
+    head = first(child_nodes(node))
+    global_value(scan, home, head)
+end
+
 # Whether a call or broadcast reads a task's result: its callee is Base's `fetch` or `asyncmap`, or Base's `map` given
 # Base's `fetch` as its function
 function reads_task_result(scan::FileScan, home::Module, node)
-    kind = JS.kind(node)
-    is_call = kind == K"call" || kind == K"dotcall"
-    is_call || return false
-    is_operator_call(node) && return false
-    head = first(child_nodes(node))
-    callee = global_value(scan, home, head)
+    callee = called_global(scan, home, node)
     callee === fetch && return true
     callee === asyncmap && return true
-    kind == K"call" && callee === map || return false
+    JS.kind(node) == K"call" && callee === map || return false
     arguments = positional_arguments(node)
     isempty(arguments) && return false
     mapped = first(arguments)
@@ -44,14 +49,14 @@ function is_dropped_read(usage::Dict{CallKey,Vector{Bool}}, node)
     is_dropped_call(usage, node, naming)
 end
 
-function check_untyped_task_results(index::SourceIndex, root::Module)
+function check_untyped_calls(index::SourceIndex, root::Module, predicate::F, kind::Symbol, detail::String) where {F}
     findings = Finding[]
     for file in index.files
         home = loaded_module(root, file.mod)
         isnothing(home) && continue
         usage = call_usage(file.scan)
         for node in walk_nodes(file.tree)
-            reads_task_result(file.scan, home, node) || continue
+            predicate(file.scan, home, node) || continue
             is_quoted(node) && continue
             is_typed_read(node) && continue
             is_dropped_read(usage, node) && continue
@@ -60,10 +65,14 @@ function check_untyped_task_results(index::SourceIndex, root::Module)
             line = source_line(node)
             text = JS.sourcetext(node)
             evidence = [:call => collapse_source(text)]
-            detail = "reads a task's result with no element type, so the value stays abstract"
-            finding = Finding(file.mod, :untyped_task_result, file.path, owner, line, detail, evidence)
+            finding = Finding(file.mod, kind, file.path, owner, line, detail, evidence)
             push!(findings, finding)
         end
     end
     findings
+end
+
+function check_untyped_task_results(index::SourceIndex, root::Module)
+    detail = "reads a task's result with no element type, so the value stays abstract"
+    check_untyped_calls(index, root, reads_task_result, :untyped_task_result, detail)
 end

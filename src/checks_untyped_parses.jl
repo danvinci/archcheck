@@ -13,12 +13,7 @@ const JSON_READERS = (JSON.parse, JSON.parsefile)
 # Whether a call or broadcast reads JSON with no target type: its callee resolves to one of JSON.jl's readers and it
 # passes one positional argument, the source, which no splat widens
 function is_untyped_parse(scan::FileScan, home::Module, node)
-    kind = JS.kind(node)
-    is_call = kind == K"call" || kind == K"dotcall"
-    is_call || return false
-    is_operator_call(node) && return false
-    head = first(child_nodes(node))
-    callee = global_value(scan, home, head)
+    callee = called_global(scan, home, node)
     any(reader -> reader === callee, JSON_READERS) || return false
     arguments = positional_arguments(node)
     length(arguments) == 1 || return false
