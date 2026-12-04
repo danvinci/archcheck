@@ -74,16 +74,36 @@ function is_sig(node)
     is_sig(children[1])
 end
 
+# The node a `where` clause or a return type wraps: its first child; nothing for an empty wrapper
+function wrapped_node(wrapper)
+    children = child_nodes(wrapper)
+    child_count(children) == 0 && return nothing
+    first(children)
+end
+
 # The call inside a signature, past `where` clauses and a return type.
 function signature_call(signature)
     node = signature
     while JS.kind(node) == K"where" || JS.kind(node) == K"::"
-        children = child_nodes(node)
-        child_count(children) == 0 && return nothing
-        node = first(children)
+        node = wrapped_node(node)
+        isnothing(node) && return nothing
     end
     JS.kind(node) == K"call" || return nothing
     node
+end
+
+# The return type a signature declares, `T` in `f(x)::T where {S}`; nothing when it declares none
+function signature_return(signature)
+    node = signature
+    while JS.kind(node) == K"where"
+        node = wrapped_node(node)
+        isnothing(node) && return nothing
+    end
+    JS.kind(node) == K"::" || return nothing
+    children = child_nodes(node)
+    child_count(children) == 2 || return nothing
+    JS.kind(first(children)) == K"call" || return nothing
+    last(children)
 end
 
 """The head and the arguments of a signature's call"""

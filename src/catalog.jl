@@ -17,6 +17,7 @@ const CHECKS = (
     ImportedNames(),
     DeclaredModules(),
     ForeignFields(),
+    OpenReturns(),
     BoxedCaptures(),
     UnusedBindings(),
     AbstractFields(),

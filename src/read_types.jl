@@ -92,8 +92,8 @@ struct UndeclaredRead
     receiver::String            # the receiver expression as written
 end
 
-# A method declared a return type that stays open or names no package struct
-struct OpenReturn end
+# A method declared a return type that names no package struct, concrete or open
+struct NoStructReturn end
 
 # A type a binding's computation returned
 struct ComputedType{T}
@@ -224,10 +224,29 @@ function apply_parameters(head, parameters)
     end
 end
 
-# An integer parameter stays the integer it writes; a type parameter resolves in `mod`
+# The names a tuple of quoted names writes, `(:a, :b)` in `NamedTuple{(:a, :b)}`; nothing for any other node
+function written_names(node)
+    JS.kind(node) == K"tuple" || return nothing
+    items = child_nodes(node)
+    isnothing(items) && return ()
+    names = Symbol[]
+    for item in items
+        JS.kind(item) == K"quote" || return nothing
+        quoted = child_nodes(item)
+        child_count(quoted) == 1 || return nothing
+        name = node_symbol(only(quoted))
+        isnothing(name) && return nothing
+        push!(names, name)
+    end
+    Tuple(names)
+end
+
+# An integer parameter stays the integer it writes and a name tuple its names; a type parameter resolves in `mod`
 function written_parameter(mod, node)
     literal = node.val
     literal isa Integer && return literal
+    names = written_names(node)
+    isnothing(names) || return names
     written_type(mod, node)
 end
 
@@ -549,7 +568,7 @@ function resolve_method_return(method::Method, @nospecialize(fn), project::Set{M
         declared = declared_return_type(code, type_ref)
         is_concrete = declared isa Type && isconcretetype(declared)
         is_struct = !isnothing(package_struct_type(declared, project))
-        return (is_concrete || is_struct) ? declared : OpenReturn()
+        return (is_concrete || is_struct) ? declared : NoStructReturn()
     end
     follow || return nothing
     sibling = forwarded_sibling_method(method, code, fn)
@@ -597,7 +616,7 @@ Base.@nospecializeinfer function compute_declared_result(
         if isnothing(outcome)
             push!(undeclared, method)
             all_agreed = false
-        elseif outcome isa OpenReturn
+        elseif outcome isa NoStructReturn
             all_agreed = false
         elseif isnothing(agreed)
             agreed = outcome

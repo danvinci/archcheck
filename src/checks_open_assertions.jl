@@ -1,5 +1,5 @@
-# Open assertions: a type assertion that names a parametric concrete type without its parameters leaves the asserted
-# value abstract, so every read of it dispatches at run time
+# Open types: a type assertion or a declared return that names a parametric concrete type without its parameters
+# leaves the value abstract, so every read of it dispatches at run time
 
 """Configured through `gate(...; checks)`. A type assertion `x::T` in a method body where `T` names, in the module the code sits in, a parametric concrete type written without its parameters (a `UnionAll` over a type that is not abstract), as `fetch(task)::Wrapper` does for `struct Wrapper{M}`, or `::Vector`, or an existential `where` assertion over a concrete parametric type or `@NamedTuple`: the asserted value stays abstract though a concrete type was meant. An abstract type, `::AbstractVector` or `::Type`, is a deliberate choice and no finding. An argument, a field, a `local` or `global` line and an assignment's typed target declare a type rather than assert one, and a name that resolves to no type, or to a local, is no finding"""
 struct OpenAssertions <: Check end
@@ -7,6 +7,13 @@ struct OpenAssertions <: Check end
 kinds(::OpenAssertions) = (:open_assertion => :advisory,)
 
 run(::OpenAssertions, ctx) = check_open_assertions(ctx.index, ctx.root)
+
+"""Runs in `CHECKS`. A method's declared return type `f(x)::T` where `T` names, in the module the method sits in, a parametric concrete type without its parameters, alone or as a member of a `Union`, as `::Wrapper`, `::Vector` or `::NamedTuple{(:a, :b)}` do, or an existential `where` type over one: callers receive an abstract value though the method states a return. An abstract type is a deliberate choice and no finding, and so is a type the method's own `where` variables close"""
+struct OpenReturns <: Check end
+
+kinds(::OpenReturns) = (:open_return => :advisory,)
+
+run(::OpenReturns, ctx) = check_open_returns(ctx.index, ctx.root)
 
 # Whether a `::` node declares the type of a binding (local, global, const, target or argument)
 function is_type_declaration(scan::FileScan, node)
@@ -47,6 +54,13 @@ function is_open_concrete(@nospecialize(resolved))
     body = declared_datatype(resolved)
     isnothing(body) && return false
     !isabstracttype(body)
+end
+
+# A type with an open concrete member: the type itself, or one member of the union it names
+function has_open_member(@nospecialize(resolved))
+    resolved isa Type || return false
+    members = union_members(resolved)
+    any(is_open_concrete, members)
 end
 
 # Type variable names introduced by one `where` clause entry, including bounded and two-sided bounds
@@ -146,20 +160,21 @@ function is_concrete_where_body(scan::FileScan, home::Module, body::JS.SyntaxNod
     !isabstracttype(datatype)
 end
 
-function is_open_where_assertion(scan::FileScan, home::Module, written::JS.SyntaxNode)
+function is_open_where_type(scan::FileScan, home::Module, written::JS.SyntaxNode)
     body, vars = strip_where_clauses(written)
     isempty(vars) && return false
     body_mentions_var(body, vars) || return false
     is_concrete_where_body(scan, home, body, vars)
 end
 
-function is_open_assertion(scan::FileScan, home::Module, written::JS.SyntaxNode)
+# A type naming a local, such as a `where` variable of the method, closes per call
+function is_open_written_type(scan::FileScan, home::Module, written::JS.SyntaxNode)
     if JS.kind(written) == K"where"
-        return is_open_where_assertion(scan, home, written)
+        return is_open_where_type(scan, home, written)
     end
     names_local(scan, written) && return false
     resolved = written_type(home, written)
-    is_open_concrete(resolved)
+    has_open_member(resolved)
 end
 
 function open_assertion_detail(written::JS.SyntaxNode)
@@ -177,7 +192,7 @@ function check_open_assertions(index::SourceIndex, root::Module)
         for node in walk_nodes(file.tree)
             written = asserted_type(file.scan, node)
             isnothing(written) && continue
-            is_open_assertion(file.scan, home, written) || continue
+            is_open_written_type(file.scan, home, written) || continue
             form = enclosing_form(node)
             owner = owner_name(form, "")
             line = source_line(node)
@@ -185,6 +200,37 @@ function check_open_assertions(index::SourceIndex, root::Module)
             evidence = [:type => collapse_source(text)]
             detail = open_assertion_detail(written)
             finding = Finding(file.mod, :open_assertion, file.path, owner, line, detail, evidence)
+            push!(findings, finding)
+        end
+    end
+    findings
+end
+
+# Julia reads a return type inside its method, so a name the signature binds closes it
+function open_return_type(scan::FileScan, home::Module, form::JS.SyntaxNode)
+    is_method_form(form) || return nothing
+    signature = first(child_nodes(form))
+    declared = signature_return(signature)
+    isnothing(declared) && return nothing
+    bound = Set(sig_argnames(signature))
+    subtree_mentions_var(declared, bound) && return nothing
+    is_open_written_type(scan, home, declared) ? declared : nothing
+end
+
+function check_open_returns(index::SourceIndex, root::Module)
+    findings = Finding[]
+    for file in index.files
+        home = loaded_module(root, file.mod)
+        isnothing(home) && continue
+        for node in walk_nodes(file.tree)
+            declared = open_return_type(file.scan, home, node)
+            isnothing(declared) && continue
+            owner = owner_name(node, "")
+            line = source_line(node)
+            text = JS.sourcetext(declared)
+            evidence = [:type => collapse_source(text)]
+            detail = "declares a parametric return type without its parameters, so callers receive an abstract value"
+            finding = Finding(file.mod, :open_return, file.path, owner, line, detail, evidence)
             push!(findings, finding)
         end
     end

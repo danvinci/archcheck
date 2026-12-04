@@ -71,7 +71,7 @@ export ForeignFields, BoxedCaptures, UnusedBindings, AbstractFields, TypeBranche
 export OneProducer, CacheKeys, CachedCalls, DerivedReaders
 export CallerAllowlist, Independent, ReaderSet, InferredCalls, OptAnalysis, OptEntry
 export UnreachedMethods, UnreadWaits, UntypedTaskResults, UntypedParses
-export UntypedValues, GeneratorTuples, GeneratorReturns, NamedTupleCrossings, OpenAssertions
+export UntypedValues, GeneratorTuples, GeneratorReturns, NamedTupleCrossings, OpenAssertions, OpenReturns
 export OwnTypeMethods, ImportAllowlist, TakerAllowlist, HolderAllowlist
 export UndefinedGlobals, PairwiseConcat, LiteralTableClones
 export Derived, PriorRun
