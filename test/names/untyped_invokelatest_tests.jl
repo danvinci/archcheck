@@ -44,4 +44,17 @@ include("calls.jl")
     @test (kept.file, kept.line) == (joinpath("src", "calls.jl"), 5)
     declared = ArchCheck.kinds(UntypedInvokelatest())
     @test (:untyped_invokelatest => :advisory) in declared
+    @test (:stale_allowance => :error) in declared
+end
+
+@testset "allowed untyped invokelatest sites stay quiet, and an unused allowance is stale" begin
+    ctx = case_context(INVOKELATEST_CALLS)
+    check = UntypedInvokelatest(allowed = (("src/calls.jl", :bare), ("src/calls.jl", :asserted)))
+    found = ArchCheck.run(check, ctx)
+    untyped = [finding for finding in found if finding.kind === :untyped_invokelatest]
+    @test evidence_rows(untyped, :call) == [(:untyped_invokelatest, "broadcasted", "Base.invokelatest.(identity, xs)"),
+                                            (:untyped_invokelatest, "kept", "invokelatest(identity, x)"),
+                                            (:untyped_invokelatest, "qualified", "Base.invokelatest(identity, x)")]
+    stale = only(finding for finding in found if finding.kind === :stale_allowance)
+    @test (stale.file, stale.symbol) == (joinpath("src", "calls.jl"), "asserted")
 end
