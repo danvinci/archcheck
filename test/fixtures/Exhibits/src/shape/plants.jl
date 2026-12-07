@@ -124,6 +124,11 @@ function call_latest(value::Int)
     Base.invokelatest(identity, value)
 end
 
+# untyped_nospecialize_call: calling an unspecialized parameter with no asserted type returns Any
+function call_unspecialized(@nospecialize(callback::Function), value::Int)
+    callback(value)
+end
+
 # generator_tuple: a Tuple whose length only the run knows
 function counted_steps(n::Int)
     Tuple(step for step in 1:n)
