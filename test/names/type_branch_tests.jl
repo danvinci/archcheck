@@ -42,6 +42,72 @@ function rebound(shape)
         shape isa Shape ? 1 : 2
     end
 end
+function local_chain(shapes)
+    part = first(shapes)
+    if part isa Shape
+        1
+    elseif part isa Int
+        2
+    else
+        3
+    end
+end
+function local_single(shapes)
+    part = first(shapes)
+    if part isa Shape
+        1
+    else
+        2
+    end
+end
+function local_self_typeof(shapes)
+    part = first(shapes)
+    if typeof(part) == typeof(part)
+        1
+    else
+        2
+    end
+end
+function closure_chain(shapes)
+    map(shapes) do item
+        if item isa Shape
+            1
+        elseif item isa Int
+            2
+        else
+            3
+        end
+    end
+end
+function quoted_chain()
+    quote
+        part = 1
+        if part isa Shape
+            1
+        elseif part isa Int
+            2
+        end
+    end
+end
+function local_guarded_chain(shapes)
+    part = first(shapes)
+    if part isa Shape
+        throw(ArgumentError("shape"))
+    elseif part isa Int
+        1
+    else
+        2
+    end
+end
+function unspecialized_chain(@nospecialize(shape))
+    if shape isa Shape
+        1
+    elseif shape isa Int
+        2
+    else
+        3
+    end
+end
 """
 
 const BRANCH_BODIES = load_package("BranchBodies", """
@@ -63,6 +129,8 @@ end
         ("flagged_ternary:label", source_line(BRANCH_BODY, "label isa String")),
         ("flagged_typeof:shape", source_line(BRANCH_BODY, "typeof(shape) == Shape")),
         ("logged:shape", source_line(BRANCH_BODY, "shape isa Shape && println")),
+        ("local_chain:part", source_line(BRANCH_BODY, "if part isa Shape")),
+        ("closure_chain:item", source_line(BRANCH_BODY, "if item isa Shape")),
     ])
     got = Set((finding.symbol, finding.line) for finding in found)
     @test got == flagged

@@ -1,4 +1,4 @@
-# A runtime type test on a method's own parameter picks a path dispatch would pick.
+# A runtime type test on a method's own parameter, or a multi-branch type-test chain on a local, picks a path dispatch would pick
 
 const TYPE_COMPARISONS = (:(==), :(===), :(!=), :(!==), :(<:))
 
@@ -53,12 +53,16 @@ end
 
 # `is_discarded` says the node's value is discarded, where && and || pick a path.
 function visit_type_branch!(walk::BranchWalk, node, is_discarded::Bool)
+    kind = JS.kind(node)
+    kind == K"quote" && return
     children = child_nodes(node)
     isnothing(children) && return
-    kind = JS.kind(node)
     is_condition = kind == K"&&" || kind == K"||"
     if is_branch_kind(kind) || (is_discarded && is_condition)
         record_type_branch!(walk, children)
+    end
+    if kind == K"if"
+        record_local_type_chain!(walk, node)
     end
     first_index = has_signature_call(node) ? 2 : 1
     for index in first_index:length(children)
@@ -72,16 +76,6 @@ function method_name(call)
     head = first(children)
     text = JS.sourcetext(head)
     String(text)
-end
-
-# The method, macro or closure whose arguments are the locals around `node`.
-function argument_form(node)
-    current = node.parent
-    while !isnothing(current)
-        is_argument_form(current) && return current
-        current = current.parent
-    end
-    nothing
 end
 
 # An argument identifier the call binds whole, outside its callee slot and any destructured tuple.
@@ -98,21 +92,35 @@ function is_whole_argument(identifier, call)
     false
 end
 
+# Owning method form, signature call and `(file, line, name)` site of a whole parameter
+struct ArgumentSite
+    form::JS.SyntaxNode              # method definition form holding the parameter
+    call::JS.SyntaxNode              # signature call node of the method
+    site::Tuple{String,Int,Symbol}   # repo-relative file, method line and parameter name
+end
+
+# The owning method form, signature call and `(file, line, name)` site of a whole parameter `subject`, or nothing
+function method_argument_site(file::FileNode, subject, arguments::Base.IdSet{JS.SyntaxNode})
+    binding = local_binding(file.scan, subject)
+    isnothing(binding) && return nothing
+    binding in arguments || return nothing
+    form = enclosing_form(binding)
+    isnothing(form) && return nothing
+    has_signature_call(form) || return nothing
+    call = signature_call(first(child_nodes(form)))
+    is_whole_argument(binding, call) || return nothing
+    site = (file.path, source_line(form), binding.val)
+    ArgumentSite(form, call, site)
+end
+
 # The signature call of the named method whose own specialized argument `subject` names, when the test sits in that
 # method's body and in no form nested in it; nothing for any other subject.
 function tested_method(walk::BranchWalk, subject, test)
-    binding = local_binding(walk.file.scan, subject)
-    isnothing(binding) && return nothing
-    binding in walk.arguments || return nothing
-    form = argument_form(binding)
-    isnothing(form) && return nothing
-    has_signature_call(form) || return nothing
-    argument_form(test) === form || return nothing
-    call = signature_call(first(child_nodes(form)))
-    is_whole_argument(binding, call) || return nothing
-    site = (walk.file.path, source_line(form), binding.val)
-    site in walk.unspecialized && return nothing
-    call
+    found = method_argument_site(walk.file, subject, walk.arguments)
+    isnothing(found) && return nothing
+    enclosing_form(test) === found.form || return nothing
+    found.site in walk.unspecialized && return nothing
+    found.call
 end
 
 function branch_statements(branch)
@@ -192,5 +200,52 @@ function record_type_branch!(walk::BranchWalk, children)
         finding = Finding(file.mod, :type_branch, file.path, symbol, line, detail)
         push!(walk.findings, finding)
         return
+    end
+end
+
+# Counts non-throw `if`/`elseif` branches testing each non-argument local's type
+function record_local_type_chain!(walk::BranchWalk, node::JS.SyntaxNode)
+    counts = IdDict{JS.SyntaxNode,Int}()
+    first_line = IdDict{JS.SyntaxNode,Int}()
+    order = JS.SyntaxNode[]
+    current = node
+    while !isnothing(current)
+        kind = JS.kind(current)
+        (kind == K"if" || kind == K"elseif") || break
+        children = child_nodes(current)
+        child_count(children) >= 2 || break
+        test = children[1]
+        branch = children[2]
+        if !is_throw_guard(branch)
+            line = source_line(test)
+            branch_seen = Base.IdSet{JS.SyntaxNode}()
+            for subject in type_subjects(test)
+                binding = local_binding(walk.file.scan, subject)
+                isnothing(binding) && continue
+                isnothing(method_argument_site(walk.file, subject, walk.arguments)) || continue
+                binding in branch_seen && continue
+                push!(branch_seen, binding)
+                if haskey(counts, binding)
+                    counts[binding] += 1
+                else
+                    counts[binding] = 1
+                    first_line[binding] = line
+                    push!(order, binding)
+                end
+            end
+        end
+        has_elseif = child_count(children) >= 3 && JS.kind(children[3]) == K"elseif"
+        current = has_elseif ? children[3] : nothing
+    end
+    file = walk.file
+    form = enclosing_form(node)
+    owner = owner_name(form, "")
+    for binding in order
+        counts[binding] >= 2 || continue
+        line = first_line[binding]
+        symbol = isempty(owner) ? string(binding.val) : string(owner, ":", binding.val)
+        detail = "a runtime type-test chain on a local picks the path"
+        finding = Finding(file.mod, :type_branch, file.path, symbol, line, detail)
+        push!(walk.findings, finding)
     end
 end

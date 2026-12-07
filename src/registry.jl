@@ -216,7 +216,7 @@ struct DeclaredModules <: Check end
 struct DeclaredExtensions <: Check end
 """Runs in `CHECKS`. Code reads a field of a struct another module owns (`foreign_field`), or reads a field on a value a package function returns when a method the call can match declares no return type (`undeclared_return`): a package function's declared return types its result, and the compiler is asked only about functions outside the package"""
 struct ForeignFields <: Check end
-"""Runs in `CHECKS`. A runtime type test on a method's own parameter picks a path."""
+"""Runs in `CHECKS`. A runtime type test on a method's own parameter, or a multi-branch `if`/`elseif` type-test chain on a local, picks a path"""
 struct TypeBranches <: Check end
 
 # A hole in the corpus makes every other result untrustworthy, so each one is an error.
