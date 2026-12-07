@@ -19,19 +19,11 @@ function run(@nospecialize(check::UntypedInvokelatest), ctx)
     check_untyped_invokelatest(ctx.index, ctx.root, allowed)
 end
 
-reads_invokelatest(scan::FileScan, home::Module, node) = called_global(scan, home, node) === Base.invokelatest
+reads_invokelatest(file::FileNode, home::Module, node) = called_global(file.scan, home, node) === Base.invokelatest
 
 function check_untyped_invokelatest(index::SourceIndex, root::Module, allowed::Vector{Tuple{String,Symbol}})
     detail = "reads invokelatest with no asserted type, so the value stays Any"
     found = check_untyped_calls(index, root, reads_invokelatest, :untyped_invokelatest, detail)
-    listed = Set(allowed)
-    seen = Set{Tuple{String,Symbol}}((finding.file, Symbol(finding.symbol)) for finding in found)
-    kept = filter(finding -> !((finding.file, Symbol(finding.symbol)) in listed), found)
-    for pair in allowed
-        pair in seen && continue
-        stale_detail = string(pair[2]) * " is allowed to read an untyped invokelatest and reads none"
-        stale = stale_finding(index, root, pair, stale_detail, Pair{Symbol,String}[])
-        push!(kept, stale)
-    end
-    kept
+    stale_text(name) = string(name) * " is allowed to read an untyped invokelatest and reads none"
+    filter_allowed_definitions(index, root, found, allowed, stale_text)
 end

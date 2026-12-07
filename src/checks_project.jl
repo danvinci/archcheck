@@ -91,6 +91,21 @@ function stale_finding(index, root, pair, detail, evidence)
     Finding(mod, :stale_allowance, path, symbol, 0, detail, evidence)
 end
 
+# Filters allowed `(file, name)` sites and appends a `:stale_allowance` finding for each unused pair
+function filter_allowed_definitions(index::SourceIndex, root::Module, found::Vector{Finding},
+                                    allowed::Vector{Tuple{String,Symbol}}, detail_of::F) where {F}
+    listed = Set(allowed)
+    seen = Set{Tuple{String,Symbol}}((finding.file, Symbol(finding.symbol)) for finding in found)
+    kept = filter(finding -> !((finding.file, Symbol(finding.symbol)) in listed), found)
+    for pair in allowed
+        pair in seen && continue
+        stale_detail = detail_of(pair[2])::String
+        stale = stale_finding(index, root, pair, stale_detail, Pair{Symbol,String}[])
+        push!(kept, stale)
+    end
+    kept
+end
+
 function stale_caller_finding(index, root, pair, callees)
     names = sort!([string(name) for name in callees])
     symbol = string(pair[2])

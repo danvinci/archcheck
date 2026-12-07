@@ -211,6 +211,23 @@ function value_child(node)
     node
 end
 
+# Unwraps grouping parentheses and trailing expressions of `let` and `begin` blocks
+function unwrapped_value(node)
+    current = node
+    while true
+        kind = JS.kind(current)
+        children = child_nodes(current)
+        if kind == K"parens" && child_count(children) == 1
+            current = children[1]
+        elseif (kind == K"let" || kind == K"block") && child_count(children) >= 1
+            current = last(children)
+        else
+            break
+        end
+    end
+    current
+end
+
 # The value each child carries: a keyword's right-hand side, otherwise the child.
 function value_children(node)
     values = JS.SyntaxNode[]

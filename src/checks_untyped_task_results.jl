@@ -19,7 +19,8 @@ end
 
 # Whether a call or broadcast reads a task's result: its callee is Base's `fetch` or `asyncmap`, or Base's `map` given
 # Base's `fetch` as its function
-function reads_task_result(scan::FileScan, home::Module, node)
+function reads_task_result(file::FileNode, home::Module, node)
+    scan = file.scan
     callee = called_global(scan, home, node)
     callee === fetch && return true
     callee === asyncmap && return true
@@ -56,7 +57,7 @@ function check_untyped_calls(index::SourceIndex, root::Module, predicate::F, kin
         isnothing(home) && continue
         usage = call_usage(file.scan)
         for node in walk_nodes(file.tree)
-            predicate(file.scan, home, node) || continue
+            predicate(file, home, node) || continue
             is_quoted(node) && continue
             is_typed_read(node) && continue
             is_dropped_read(usage, node) && continue
