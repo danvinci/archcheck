@@ -14,6 +14,7 @@ const PLANTED = Set{Tuple{String,String,String}}([
     ("blanket_export", "src/shape/Shape.jl", ""),
     ("boxed_capture", "src/shape/plants.jl", "boxed_total"),
     ("cache_key", "src/shape/derived.jl", "make_span"),
+    ("closure_argument", "src/shape/plants.jl", "closure_tagged"),
     ("cycle", "", ""),
     ("dead_code", "src/shape/plants.jl", "never_called"),
     ("duplicate_owner", "", "twin_name"),

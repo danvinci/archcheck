@@ -17,6 +17,7 @@ const NOT_APPLICABLE = (
     (ImportAllowlist, "the package is one module, so it reaches no other package module"),
     (TakerAllowlist, "no type of the package is closed to a list of definitions"),
     (HolderAllowlist, "no type of the package is closed to a list of holders"),
+    (ClosureArguments, "no tag-sensitive callee is configured for this package"),
 )
 
 function exhibit_workload()
@@ -90,6 +91,7 @@ function exhibit_checks()
     push!(active, UntypedParses())
     push!(active, UntypedInvokelatest())
     push!(active, UntypedNospecializeCalls())
+    push!(active, ClosureArguments((Exhibits.Shape.tagged_eval,)))
     push!(active, OwnTypeMethods(Exhibits.Contracts))
     push!(active, ImportAllowlist(Exhibits.Contracts => ()))
     takers = (("src/contracts/Contracts.jl", :scaled), ("src/contracts/Contracts.jl", :run_logic))

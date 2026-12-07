@@ -129,6 +129,13 @@ function call_unspecialized(@nospecialize(callback::Function), value::Int)
     callback(value)
 end
 
+# closure_argument: a closure passed to a tag-sensitive callee compiles fresh per site
+tagged_eval(fn, value::Int) = fn(value)
+
+function closure_tagged(value::Int)
+    tagged_eval(x -> x + 1, value)
+end
+
 # generator_tuple: a Tuple whose length only the run knows
 function counted_steps(n::Int)
     Tuple(step for step in 1:n)
