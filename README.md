@@ -1,8 +1,8 @@
 # ArchCheck
 
-ArchCheck is an architecture gate for Julia packages that runs in the test suite. It checks how files and modules depend on each other, which names cross module boundaries, and where values are made and read.
+ArchCheck is an architecture gate for Julia packages that runs inside the test suite. It checks module and file dependencies, boundary crossings, type stability, and value ownership.
 
-Each finding states a fact the package's source, Julia's own load record or the compiler's inference proves. No finding rests on a score, a threshold or a confidence level, so a finding is either fixed or reported to ArchCheck as a bug.
+Every finding states a fact proved by the package's source, Julia's load record, or compiler inference. Nothing rests on a score, threshold, or confidence tier: fix a finding or report it to ArchCheck as a bug.
 
 ## Quickstart
 
@@ -10,62 +10,64 @@ Each finding states a fact the package's source, Julia's own load record or the 
 using Pkg; Pkg.add(url = "https://github.com/danvinci/archcheck")
 ```
 
-Then, in `test/runtests.jl`:
+In `test/runtests.jl`:
 
 ```julia
 using ArchCheck, MyPackage
 ArchCheck.gate(MyPackage)
 ```
 
-`gate` parses `src/` once and runs the default checks. It prints the findings new since the last run and writes every finding as a JSON line to `test/out/architecture.jsonl`. A finding of an error kind makes it throw; `error_kinds = (:dead_code,)` makes more kinds blocking. ArchCheck needs Julia 1.14 or later.
+`gate` parses `src/` once and runs the default checks. It prints findings new since the last run and writes every finding as a JSON line to `test/out/architecture.jsonl`. Any finding of an error kind throws; pass `error_kinds = (:dead_code,)` to promote advisory kinds. ArchCheck requires Julia 1.14 or later.
 
-The gate parses files and runs its static checks in parallel when Julia has more than one thread, and its findings are byte-identical at any thread count. `Pkg.test` passes the parent's thread count on, so run `julia --threads=auto --project -e 'using Pkg; Pkg.test()'`.
+File parsing and static checks run in parallel when Julia starts with multiple threads, producing byte-identical findings at any thread count. `Pkg.test` inherits the parent's thread count, so run `julia --threads=auto --project -e 'using Pkg; Pkg.test()'`.
 
 ## What it checks
 
-By default (`ArchCheck.CHECKS`), the gate holds that:
+By default (`ArchCheck.CHECKS`), the gate enforces nine invariants:
 
-- **Every source file is loaded code** (`Corpus`). Every file parses, and an include call in the loaded code names every `src/` file. The files a load includes, and the module each goes into, come from the record Julia keeps in the package's cache file. Without a cache file the gate follows the literal includes in the branches this Julia runs, and an include of a missing file or a computed path is a hole. A loaded module whose source the repository holds but no include reaches is a hole too.
-- **Dependencies follow load order** (`ModuleBackEdges`, `ModuleCycles`, `FileBackEdges`). Modules and files depend only on what loads before them, with no cycles. A module may use the modules that enclose it; `strict = true` holds those to the order too. A definition that needs only lower layers is reported as one to move down (`Sinkable`, `FileSinkable`).
-- **Modules meet through their published names** (`ReachesInternal`, `DeclaredModules`, `ForeignFields`). Code reaches any other module, Base and Core included, only through its exported or `public` names, in source, entry scripts and unloaded extensions alike. It declares each package module it reaches with a `using` or `import` line, and reads no field of a struct another module owns. A field read through an abstract annotation is reported only when every package struct declaring that field belongs to another module. A reach into one of the package's own modules, extensions included, is a `reaches_own_internal` and a reach into any other module a `reaches_internal`, so a package can make the first blocking alone. `ReachesInternal(allowed = (Base.Compiler, Base => (:RefValue,)))` names the outside modules, whole or by name, a package reads on purpose; an allowed name nothing reads is a `stale_allowance`.
-- **Imports are explicit and used** (`ImportedNames`). A name read from outside comes through an import list rather than a bare `using`, and every name an import list binds is read, a method defined through it included.
-- **Methods extend only what the package owns** (`ModulePiracy`). A method on an outside function takes a type the package owns; `strict = true` judges each module alone.
-- **Exports are owned, defined and used** (`OwnerUniqueness`, `StaleExports`, `BlanketExports`, `DeadCode`). Each exported name has one owner and a definition, and nothing is exported wholesale. A module and the modules it encloses count as one owner, and a name only declared `public` is no export. Every function the package's loaded methods add to is used, with exported and `public` names counting as used unless `public_is_entry = false`.
-- **Types and dispatch stay concrete** (`AbstractFields`, `BoxedCaptures`, `TypeBranches`). Struct fields have concrete types, judged by a container's own element types (`Vector{Vector{Any}}` is closed) and by each member of a union. `AbstractFields(allowed = (("src/parts.jl", :Assembly, :parts),))` names the fields a package stores open on purpose; an allowed field that is closed is a `stale_allowance`. Closures box no captured local, and dispatch picks a method's path rather than a runtime type test.
-- **Every binding is read** (`UnusedBindings`: `unused_argument`, `unused_local`, `ignored_parameter`). Each argument and local a method names is read, and no position of a function is ignored by every method under one declared type. A name starting with `_` is exempt, and so is a stub, a method whose whole body is one `throw` call. A macro call counts a name as read when its expansion holds it, or when the expansion fails.
-- **Shapes stay simple** (`TupleReturns`, `TupleIterations`, `ExpressionClones`, `StorageOverloads`). No function returns a bare tuple of three or more values, no flatten iterates a Tuple or NamedTuple, no expression or contiguous statement sequence is copied across methods, and no function takes the same values in two array storages.
+- **Every source file is loaded code** (`Corpus`). Every file parses, and loaded code includes every file under `src/`. Include paths and target modules come from Julia's package cache; without a cache, the gate follows literal includes in active branches and flags missing files, computed paths, and unincluded modules.
+- **Dependencies follow load order** (`ModuleBackEdges`, `ModuleCycles`, `FileBackEdges`, `Sinkable`, `FileSinkable`). Modules and files depend only on code loaded earlier, with no cycles. Passing `strict = true` holds nested modules to the same order toward enclosing modules. Definitions that depend only on lower layers report as `Sinkable` or `FileSinkable`.
+- **Modules meet through published names** (`ReachesInternal`, `DeclaredModules`, `ForeignFields`). Source files, entry scripts, and unloaded extensions reach outside modules (Base and Core included) only through exported or `public` names. Each package module declares every sibling it reaches with `using` or `import`, and reads no field of another module's struct. Own-package internal reads report as `reaches_own_internal`, external ones as `reaches_internal`; `ReachesInternal(allowed = (Base.Compiler, Base => (:RefValue,)))` permits deliberate reads and flags unused entries as `stale_allowance`.
+- **Imports are explicit and used** (`ImportedNames`). External names arrive through explicit import lists, and every imported binding is read, including methods defined on it.
+- **Methods extend owned types or functions** (`ModulePiracy`). Methods on outside functions take at least one package-owned argument type; `strict = true` enforces ownership per module.
+- **Exports and globals are owned, defined, and used** (`OwnerUniqueness`, `StaleExports`, `BlanketExports`, `DeadCode`, `UndefinedGlobals`). Each exported name has one owner and a live definition, with no wholesale exports; names marked only `public` are distinct from exports. Every package function is reached from an entry point (exports and `public` names count unless `public_is_entry = false`), and lowered methods read no undefined `GlobalRef` in their own module.
+- **Types and dispatch stay concrete** (`AbstractFields`, `OpenReturns`, `BoxedCaptures`, `TypeBranches`). Struct fields hold concrete types, judged per container element type and union member (`AbstractFields(allowed = (("src/parts.jl", :Assembly, :parts),))` permits deliberate open fields). Declared return types on Base and Core containers or records name their element types (`OpenReturns`). Closures box no captured local (`BoxedCaptures`), and methods avoid runtime type tests on specialized parameters or multi-branch `if`/`elseif` type-test chains on locals (`TypeBranches`).
+- **Every binding is read** (`UnusedBindings`: `unused_argument`, `unused_local`, `ignored_parameter`). Named arguments and locals are read, and no positional slot is ignored across every method of a function under one declared type. Leading `_` names, single-`throw` stubs, and names referenced by macro expansions are exempt.
+- **Shapes and idioms stay simple** (`TupleReturns`, `TupleIterations`, `PairwiseConcat`, `ExpressionClones`, `LiteralTableClones`, `StorageOverloads`). Functions avoid bare tuples of three or more slots, `Iterators.flatten` over `Tuple` or `NamedTuple`, pairwise concatenation via `reduce(vcat/hcat, ...; init = ...)` or `foldl`/`foldr`, duplicated expressions or statement sequences across methods, `const` literal tables copied from `src/` into entry scripts, and identical methods specialized on multiple array storage types.
 
-Rules a package configures join through `checks = (ArchCheck.CHECKS..., ...)`:
+Configured rules join through `checks = (ArchCheck.CHECKS..., ...)`:
 
-| Check | A finding |
+| Check | What it flags |
 |---|---|
-| `CallerAllowlist` | a reference to a listed function from a definition outside its allowed list, or from load-time code, cited at its first reference |
-| `Independent` | a reference between modules declared independent |
-| `DeclaredExtensions` | a method on another module's function that its owner leaves unmarked public, or undocumented in every module |
-| `ReaderSet` | a concrete subtype no method of a required reader matches |
-| `OptAnalysis` | a listed call whose inferred code dispatches at runtime or boxes a local |
-| `InferredCalls` | a call no method matches at any argument type inference allows (`failing_call`), or a discarded call that writes nothing, cannot throw and returns a value at every argument its method accepts (`dropped_value`) |
-| `NamedTupleCrossings` | a top-level function that hands back a named tuple literal another file keeps: a file of another module, or a file of its own module that does not destructure the result by name where the call lands; `allowed` lists the (file, function) pairs a package hands back as named tuples on purpose, and a pair naming no such function is a `stale_allowance` |
-| `OpenAssertions` | a type assertion in a method body to a parametric concrete type written without its parameters, `fetch(task)::Wrapper` for `struct Wrapper{M}` or `::Vector`, which leaves the value abstract; an abstract type such as `::AbstractVector` is no finding |
-| `UnreadWaits` | a discarded `fetch`, a `wait` the method graph's inference resolves to the wait on a task (needs `entries`), a `fetch` or `wait` passed to `foreach` or to a call whose value goes unread, or an `@sync` block |
-| `UntypedTaskResults` | a read value of Base's `fetch(t)`, `fetch.(ts)`, `map(fetch, ts)` or `asyncmap(...)` that no type assertion on the call or typed comprehension around it gives an element type |
-| `UntypedParses` | a call of JSON.jl's `parse` or `parsefile`, bare or qualified, given no target type, so every read of the value by key dispatches at run time |
-| `UntypedInvokelatest` | a read value of `Base.invokelatest`, bare, qualified or broadcast, that no type assertion on the call or typed comprehension around it narrows from Any; `allowed` lists the (file, definition) pairs allowed to read an untyped `invokelatest` on purpose, and a pair with no such call is a `stale_allowance` |
-| `UntypedValues` | an empty `[]`, `Dict()`, `Set()` or `IdDict()` with no element type, in `src/` and the directories `dirs` names |
-| `GeneratorTuples` | a `Tuple(x)` call where `x` is a generator or comprehension, so inference cannot know the tuple's length (`ntuple(f, n)` builds it at a known length) |
-| `GeneratorReturns` | a top-level function whose returned value, its body's tail or a `return`, is a generator, which a caller iterating it nests in its own, reported once at the definition |
-| `ImportAllowlist` | a reference from a listed module's code, nested modules included, to a package module outside its own tree and the trees of the modules listed for it, or a listed module its tree references nowhere (`stale_allowance`) |
-| `TakerAllowlist` | a method whose argument can hold a value of a listed type, a subtype or an instance of it, in a definition outside the type's allowed list, or an allowed definition that takes none (`stale_allowance`) |
-| `HolderAllowlist` | a struct field whose stored type holds a listed type, directly or as an element or parameter, in a struct outside the type's allowed holders, or an allowed holder with no such field (`stale_allowance`) |
-| `OwnTypeMethods` | a method a listed module defines on its own function that takes no argument, or an argument type the module does not define |
+| `CallerAllowlist` | Reference to a listed function outside its allowed definitions (or in load-time code), cited at first use. |
+| `Independent` | Reference between modules declared independent. |
+| `DeclaredExtensions` | Method on another module's function left non-`public` by its owner or undocumented everywhere. |
+| `ReaderSet` | Concrete subtype missing a method for a required reader. |
+| `OptAnalysis` | Listed entry call whose inferred code performs runtime dispatch or boxes a local. |
+| `InferredCalls` | Call matching no method at inferred argument types (`failing_call`), or a discarded pure non-throwing call (`dropped_value`). |
+| `NamedTupleCrossings` | Top-level function returning a named tuple literal kept across files without immediate destructuring (`allowed` permits exceptions). |
+| `OpenAssertions` | Type assertion in a method body naming a parametric concrete type without its parameters (such as `::Vector` or `::Wrapper`). |
+| `UnreadWaits` | Discarded `fetch`, task `wait` resolved through `entries`, `fetch`/`wait` passed to an unread call or `foreach`, or an `@sync` block. |
+| `UntypedTaskResults` | Read value of `fetch(t)`, `fetch.(ts)`, `map(fetch, ts)`, or `asyncmap(...)` without a type assertion or typed comprehension. |
+| `UntypedParses` | `JSON.parse` or `JSON.parsefile` call with no target type. |
+| `UntypedInvokelatest` | Read value of `Base.invokelatest` (call or broadcast) without a type assertion or typed comprehension (`allowed` permits exceptions). |
+| `UntypedNospecializeCalls` | Read value of a call or broadcast to a method's own `@nospecialize` parameter without a type assertion or typed comprehension (`allowed` permits exceptions). |
+| `ClosureArguments` | Inline closure (`do`, `->`, `function (...)`, including `let`/`begin` wrappers) or local closure binding passed as a positional argument to a configured callee such as `ForwardDiff.derivative` (`allowed` permits exceptions). |
+| `UntypedValues` | Empty `[]`, `Dict()`, `Set()`, or `IdDict()` literal with no element type, in `src/` and any directory listed in `dirs`. |
+| `GeneratorTuples` | `Tuple(x)` over a generator or comprehension where inference cannot determine tuple length. |
+| `GeneratorReturns` | Top-level function returning a generator directly. |
+| `ImportAllowlist` | Reference from a listed module's subtree to a package module outside its allowed subtrees (unused entries report `stale_allowance`). |
+| `TakerAllowlist` | Method taking a closed type (or subtype/instance of it) outside the type's allowed definitions (`stale_allowance` on unused entries). |
+| `HolderAllowlist` | Struct field storing a closed type (directly, as element, or as parameter) outside allowed holders (`stale_allowance` on unused entries). |
+| `OwnTypeMethods` | Method defined by a listed module on its own function taking no argument or a foreign argument type. |
 
 ## Declared values
 
-A package names its expensive or meaning-bearing values with `Derived(producer; key, cache, readers, converters)` and passes them as `gate(MyPackage; derived = (...))`. The gate then holds that one function produces each value (`OneProducer`), its key names one evaluation (`CacheKeys`), its callers write the cache (`CachedCalls`), and it reaches only its readers (`DerivedReaders`).
+Register expensive or meaning-bearing values with `Derived(producer; key, cache, readers, converters)` and pass `gate(MyPackage; derived = (...))`. The gate checks that one function produces each value (`OneProducer`), its key identifies one evaluation (`CacheKeys`), callers go through the cache (`CachedCalls`), and only declared readers consume it (`DerivedReaders`).
 
 ## Methods a run never compiled
 
-`UnreachedMethods` reports each method of the package that a run left uncompiled. The run is a `workload`, a function the gate calls before it reads Julia's method table:
+`UnreachedMethods` lists every package method left uncompiled after a `workload` runs:
 
 ```julia
 ArchCheck.gate(MyPackage;
@@ -73,7 +75,7 @@ ArchCheck.gate(MyPackage;
     workload = () -> MyPackage.main())
 ```
 
-The package's own test suite serves as the workload when the gate runs at the end of `test/runtests.jl`, after the tests:
+To reuse the test suite itself as the workload, run the gate at the end of `test/runtests.jl` with `PriorRun()`:
 
 ```julia
 ArchCheck.gate(MyPackage;
@@ -81,8 +83,8 @@ ArchCheck.gate(MyPackage;
     workload = PriorRun())
 ```
 
-`PriorRun()` runs nothing, so `UnreachedMethods` reports the methods the tests never compiled; a test that errors inside a testset still counts every method it ran. An extension whose trigger only the tests load is judged too, since the gate reads the modules loaded when it runs. With `entries`, a method that a call in the method graph can land on counts as reached.
+`PriorRun()` runs nothing extra and inspects the methods already compiled during the test run, including extensions loaded only by tests. Passing `entries` also counts methods reachable in the static method graph.
 
 ## Writing a check
 
-A check is a `Check` subtype with `ArchCheck.kinds` and `ArchCheck.run` methods, passed through `checks`. `run` reads a `Context`: the one parse of the package (`ctx.index`), its loaded modules, and what the workload did. `ArchCheck.run(check, Context(MyPackage))` runs one check alone. A `Context`'s fields are ArchCheck's internal records and change between versions.
+Subtype `Check`, implement `ArchCheck.kinds` and `ArchCheck.run`, and pass the instance through `checks`. `run` receives a `Context` holding the shared `SourceIndex` (`ctx.index`), loaded modules, and workload observations. Call `ArchCheck.run(check, Context(MyPackage))` to run a single check directly; treat `Context` fields as internal to ArchCheck.
