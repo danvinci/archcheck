@@ -40,16 +40,6 @@ function holds_type(@nospecialize(stored), @nospecialize(held))
     any(parameter -> holds_type(parameter, held), body.parameters)
 end
 
-# Each concrete struct a module defines under its own name
-function own_structs(mod::Module)
-    found = Pair{Symbol,DataType}[]
-    for (name, body) in struct_bindings(mod)
-        isabstracttype(body) && continue
-        is_own_struct_name(mod, name, body) && push!(found, name => body)
-    end
-    found
-end
-
 function unlisted_holder_finding(owner::Symbol, name::Symbol, field::Symbol, @nospecialize(stored), @nospecialize(held),
                                  sites)
     file, line = site_of(sites, owner, name, ("", 0))

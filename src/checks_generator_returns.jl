@@ -7,14 +7,29 @@ kinds(::GeneratorReturns) = (:generator_return => :advisory,)
 
 run(::GeneratorReturns, ctx) = check_generator_returns(ctx.index)
 
-# The expressions a body's value can be, followed through a block's or a `let`'s last statement, a `return`'s value,
-# and each arm of an `if`, `elseif` or ternary
+# The expressions a body's value can be, followed through blocks, `let`, `return`, parens, `try`/`catch` and branch arms
 function value_tails!(found, node)
     kind = JS.kind(node)
     children = child_nodes(node)
     child_count(children) == 0 && return push!(found, node)
     if kind == K"block" || kind == K"let" || kind == K"return"
         return value_tails!(found, last(children))
+    end
+    if kind == K"parens" && child_count(children) == 1
+        return value_tails!(found, only(children))
+    end
+    if kind == K"try"
+        for child in children
+            child_kind = JS.kind(child)
+            child_kind == K"finally" && continue
+            if child_kind == K"catch"
+                catch_parts = child_nodes(child)
+                child_count(catch_parts) > 0 && value_tails!(found, last(catch_parts))
+            else
+                value_tails!(found, child)
+            end
+        end
+        return found
     end
     is_branch_kind(kind) || return push!(found, node)
     for arm in children[2:end]

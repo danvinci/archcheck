@@ -222,6 +222,24 @@ function is_own_struct_name(mod::Module, name::Symbol, body::DataType)
     declared_type === family && name === nameof(family) && parentmodule(body) === mod
 end
 
+# Each concrete struct a module defines under its own name
+function own_structs(mod::Module)
+    found = Pair{Symbol,DataType}[]
+    for (name, body) in struct_bindings(mod)
+        isabstracttype(body) && continue
+        is_own_struct_name(mod, name, body) && push!(found, name => body)
+    end
+    found
+end
+
+# The (repo-relative path, struct name, field name) triples a field check is configured with
+function field_triples(written)
+    ntuple(length(written)) do position
+        triple = written[position]
+        (String(triple[1]), Symbol(triple[2]), Symbol(triple[3]))
+    end
+end
+
 function check_abstract_fields(mods, sites, index::SourceIndex)
     package = Set(mods)
     findings = Finding[]
@@ -241,9 +259,9 @@ function check_abstract_fields(mods, sites, index::SourceIndex)
     findings
 end
 
-# The open fields the package does not store open on purpose, and a stale allowance for each allowed field no finding
-# names; a file the index lacks is cited under the package's own module
-function allowed_fields(findings, allowed::Vector{Tuple{String,Symbol,Symbol}}, index::SourceIndex, root::Module)
+# Filters allowed `(file, struct, field)` sites and appends a `:stale_allowance` finding for each unused triple
+function allowed_fields(findings, allowed::Vector{Tuple{String,Symbol,Symbol}}, index::SourceIndex, root::Module,
+                        detail_of::F) where {F}
     kept = Finding[]
     matched = Set{Tuple{String,Symbol,Symbol}}()
     for finding in findings
@@ -261,7 +279,7 @@ function allowed_fields(findings, allowed::Vector{Tuple{String,Symbol,Symbol}}, 
         held = findfirst(file -> file.path == path, index.files)
         mod = isnothing(held) ? nameof(root) : index.files[held].mod
         symbol = string(name, ".", field)
-        detail = symbol * " is allowed to store an open type and stores a closed one"
+        detail = detail_of(symbol)::String
         push!(kept, Finding(mod, :stale_allowance, path, symbol, 0, detail))
     end
     kept

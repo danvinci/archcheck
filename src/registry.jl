@@ -195,7 +195,7 @@ struct UnusedBindings <: Check end
 struct AbstractFields{A<:NTuple{N,Tuple{String,Symbol,Symbol}} where N} <: Check
     allowed::A   # (repo-relative path, struct name, field name) triples that store an open type on purpose
 end
-AbstractFields(; allowed = ()) = AbstractFields(Tuple(allowed))
+AbstractFields(; allowed = ()) = AbstractFields(field_triples(allowed))
 """Configured through `gate(...; checks)` with a supertype and the readers its concrete subtypes must answer. A subtype with no matching method is a finding."""
 struct ReaderSet{S, R<:Tuple} <: Check
     super::Type{S}  # concrete subtypes of this type must answer each reader
@@ -284,7 +284,8 @@ kinds(::UnusedBindings) = (:unused_argument => :advisory, :unused_local => :advi
 function run(@nospecialize(check::AbstractFields), ctx)
     allowed = collect(Tuple{String,Symbol,Symbol}, check.allowed)
     found = check_abstract_fields(package_modules(ctx), ctx.sites, ctx.index)
-    allowed_fields(found, allowed, ctx.index, ctx.root)
+    stale_text(symbol) = symbol * " is allowed to store an open type and stores a closed one"
+    allowed_fields(found, allowed, ctx.index, ctx.root, stale_text)
 end
 kinds(::AbstractFields) = (:abstract_field => :advisory, :stale_allowance => :error)
 
