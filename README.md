@@ -56,6 +56,9 @@ Configured rules join through `checks = (ArchCheck.CHECKS..., ...)`:
 | `UntypedInvokelatest` | Read value of `Base.invokelatest` (call or broadcast) without a type assertion or typed comprehension (`allowed` permits exceptions). |
 | `UntypedNospecializeCalls` | Read value of a call or broadcast to a method's own `@nospecialize` parameter without a type assertion or typed comprehension (`allowed` permits exceptions). |
 | `ClosureArguments` | Inline closure (`do`, `->`, `function (...)`, including `let`/`begin` wrappers) or local closure binding passed as a positional argument to a configured callee such as `ForwardDiff.derivative` (`allowed` permits exceptions). |
+| `ClosureNamedTuples` | Named tuple literal holding a closure in a field (written inline or through a local) that a function returns, passes to a call, or stores outside its locals (`allowed` permits exceptions). |
+| `UnionTupleSignatures` | Tuple parameter, keywords included, whose `Union`, abstract or unparameterized slots admit `max_combinations` (default 8) or more combinations of concrete types, with no `@nospecialize` (`allowed` permits exceptions). |
+| `SpecializationBudget` | Definition a `workload` left compiled at more than `limit` (default 6) distinct signatures (`allowed` permits exceptions). |
 | `UntypedValues` | Empty `[]`, `Dict()`, `Set()`, or `IdDict()` literal with no element type, in `src/` and any directory listed in `dirs`. |
 | `WrittenAny` | Bare `Any` written outside `<:` or `>:` type bounds and quoted code, in `src/` and any directory listed in `dirs`. |
 | `StringPayloads` | `Dict{String,V}` type with a non-`String` value type, in `src/` and any directory listed in `dirs`. |
