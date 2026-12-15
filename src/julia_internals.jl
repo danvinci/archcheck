@@ -139,14 +139,15 @@ function widened_argument_type(code, sptypes, @nospecialize(arg))
     Core.Compiler.widenconst(inferred)
 end
 
-"""Whether an instance is the one Julia compiles for its own signature: `Core.Compiler.get_compileable_sig` gives the
-signature Julia compiles a call at, which differs from an instance it would not compile as it stands"""
-function is_compileable_instance(instance::Core.MethodInstance)
+# The signature Julia compiles for calls at an instance's types, widened where `@nospecialize` asks; nothing for none
+function compiled_signature(instance::Core.MethodInstance)
     method = instance.def
-    method isa Method || return false
-    compiled = Core.Compiler.get_compileable_sig(method, instance.specTypes, instance.sparam_vals)
-    compiled === instance.specTypes
+    method isa Method || return nothing
+    Core.Compiler.get_compileable_sig(method, instance.specTypes, instance.sparam_vals)
 end
+
+# Whether an instance is the one Julia compiles for its own signature, rather than one only inference reads
+is_compileable_instance(instance::Core.MethodInstance) = compiled_signature(instance) === instance.specTypes
 
 """Whether a statement's inferred type is a box, past a constant and inference's mark of limited accuracy:
 `Core.Compiler.ignorelimited` drops the mark and `widenconst` the constant"""
@@ -210,6 +211,14 @@ reads the body's name out of the keyword sorter's lowered code."""
 function body_function(method::Method)
     declares_keywords(method) || return nothing
     Base.bodyfunction(method)
+end
+
+# The methods a written one runs as: itself and, when it declares keywords, the body each call to it reaches
+function lowered_methods(method::Method)
+    lowered = Method[method]
+    body = body_function(method)
+    isnothing(body) || append!(lowered, methods(body))
+    lowered
 end
 
 # A keyword body is the function lowering names `#name#kw_body#N`. Julia 1.14 records no flag for it. `bodyfunction`

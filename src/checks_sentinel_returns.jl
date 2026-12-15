@@ -6,7 +6,8 @@ struct SentinelReturns{M<:NTuple{K,Module} where K, A<:NTuple{N,Tuple{String,Sym
     allowed::A   # (repo-relative path, function name) pairs allowed to return a sentinel on purpose
 end
 
-function SentinelReturns(modules::Module...; allowed = ())
+function SentinelReturns(@nospecialize(modules::Module...);
+                         @nospecialize(allowed = ()))
     allunique(modules) || throw(ArgumentError("SentinelReturns names a module twice: $modules"))
     pairs = definition_pairs(allowed)
     SentinelReturns(modules, pairs)

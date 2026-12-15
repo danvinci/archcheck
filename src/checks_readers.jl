@@ -13,10 +13,10 @@ const MOVED_CALLEES = (
     :apply_type, :typeassert, :isa, :typeof, :nfields, :fieldtype,
 )
 
-struct DerivedItem{P,R<:Tuple,V<:Tuple}
-    producer::P                         # function that computes the value
-    readers::R                          # functions allowed to receive the value
-    converters::V                       # functions allowed to convert the value
+struct DerivedItem
+    producer::Any                       # function that computes the value
+    readers::Base.IdSet{Any}            # functions allowed to receive the value
+    converters::Base.IdSet{Any}         # functions allowed to convert the value
     wrapper::Union{Nothing,DataType}    # package struct returned; nothing for a value the parse follows
     home::Symbol                        # module key of the producer's module
     label::String                       # producer name recorded in evidence
@@ -24,8 +24,8 @@ struct DerivedItem{P,R<:Tuple,V<:Tuple}
 end
 
 # One method's walk: what stays fixed while the walk descends its body.
-struct MethodWalk{I<:DerivedItem}
-    item::I                             # the declared value under check
+struct MethodWalk
+    item::DerivedItem                   # the declared value under check
     file::FileNode                      # file holding the method
     site::MethodSite                    # method the findings name
     known::Base.IdSet{JS.SyntaxNode}    # forms walked from their own sites
@@ -40,7 +40,7 @@ struct HeldStep
     bridged::Bool      # a converter received the value in this method
 end
 
-function run(::DerivedReaders, ctx)
+function run(::DerivedReaders, @nospecialize(ctx))
     findings = Finding[]
     modules = Set{Module}(package_modules(ctx))
     for derived in ctx.derived
@@ -68,11 +68,13 @@ function producer_wrapper(producer, modules)
     nothing
 end
 
-function derived_item(derived, wrapper)
+function derived_item(@nospecialize(derived), wrapper)
     producer = derived.producer
     home = module_key(parentmodule(producer))
     label = string(nameof(producer))
-    DerivedItem(producer, derived.readers, derived.converters, wrapper, home, label, Finding[])
+    readers = Base.IdSet{Any}(derived.readers)
+    converters = Base.IdSet{Any}(derived.converters)
+    DerivedItem(producer, readers, converters, wrapper, home, label, Finding[])
 end
 
 # The code the method graph's inference typed at each instance its walk expanded, before the optimizer inlines a call.

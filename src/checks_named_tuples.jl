@@ -148,15 +148,19 @@ function carries_named_tuple(scan::FileScan, home, expr, nt_locals::Set{Symbol})
     false
 end
 
+# The entries a named tuple literal writes, `a` or `a = x` each; none for `(;)`
+function named_entries(literal)
+    slots = child_nodes(literal)
+    opening = first(slots)
+    entries = JS.kind(opening) == K"parameters" ? child_nodes(opening) : slots
+    isnothing(entries) ? JS.SyntaxNode[] : entries
+end
+
 # Whether a named tuple literal or constructor call nests another named tuple in any field
 function has_nested_named_tuple(scan::FileScan, home, node, nt_locals::Set{Symbol})
     if is_named_tuple(node)
-        slots = child_nodes(node)
-        opening = first(slots)
-        entries = JS.kind(opening) == K"parameters" ? child_nodes(opening) : slots
-        isnothing(entries) && return false
-        for entry in entries
-            value = JS.kind(entry) == K"=" ? last(child_nodes(entry)) : entry
+        for entry in named_entries(node)
+            value = value_child(entry)
             carries_named_tuple(scan, home, value, nt_locals) && return true
         end
         return false
@@ -172,12 +176,8 @@ end
 # Written field names of a named tuple literal or a parameterized `NamedTuple{(:a, :b)}(...)` call
 function field_names(node)
     if is_named_tuple(node)
-        slots = child_nodes(node)
-        opening = first(slots)
-        entries = JS.kind(opening) == K"parameters" ? child_nodes(opening) : slots
-        isnothing(entries) && return String[]
         fields = String[]
-        for entry in entries
+        for entry in named_entries(node)
             is_assigned = JS.kind(entry) == K"="
             named = is_assigned ? first(child_nodes(entry)) : entry
             text = JS.sourcetext(named)
