@@ -29,7 +29,7 @@ function read_methods(mods)
     finish_methods(defined, foreign, nested, project)
 end
 
-function Context(index::SourceIndex, root::Module, mods; methods = nothing, derived = ())
+function Context(index::SourceIndex, root::Module, mods; methods = nothing, @nospecialize(derived = ()))
     callgraphs = Dict(m => build_call_graph(index, m) for m in keys(index.rank))
     sites = def_sites(index)
     modules = package_modules(root, mods)
@@ -41,7 +41,8 @@ function Context(index::SourceIndex, root::Module, mods; methods = nothing, deri
 end
 
 """What `gate` builds for `pkg`, so `run(check, Context(pkg))` runs one check without the gate. `entries` seed the method graph."""
-function Context(pkg::Module; src = joinpath(pkgdir(pkg), "src"), entry_dirs = String[], entries = (), derived = ())
+function Context(pkg::Module; src = joinpath(pkgdir(pkg), "src"), entry_dirs = String[],
+                 @nospecialize(entries = ()), @nospecialize(derived = ()))
     parses = package_parses(src)
     parse_package!(parses, source_root(src), entry_dirs)
     extensions = loaded_extensions(pkg, parses.repo)
@@ -67,7 +68,7 @@ end
 
 # The context with the calls between methods from `entries`; unchanged when none is declared. The walk makes a
 # specialization of each method it walks, so a workload's reach and compiled calls are read before it.
-function with_method_graph(ctx::Context, entries)
+function with_method_graph(@nospecialize(ctx::Context), @nospecialize(entries))
     isempty(entries) && return ctx
     project = package_modules(ctx)
     names = value_names(ctx.index)
@@ -89,10 +90,10 @@ function kinds end
 function run end
 
 """When a check reads the package: `:static` by default, before the workload, from the parse and the loaded modules; `:graph` after the method graph's walk, which follows the workload, from `ctx.methods`; `:workload` then too, from `ctx.observed`."""
-phase(::Check) = :static
+phase(@nospecialize(::Check)) = :static
 
-# A finding's kind must be one its check declares, or the gate has no severity for it.
-function declared_findings(check, found)
+# A finding's kind must be one its check declares, or the gate has no severity for it. One compiled run for every check
+function declared_findings(@nospecialize(check), found)
     declared = Set(first(pair) for pair in kinds(check))
     stray = Set(f.kind for f in found if !(f.kind in declared))
     if !isempty(stray)
@@ -169,7 +170,7 @@ struct ReachesInternal{N} <: Check
     allowed_names::Vector{Tuple{Module,Symbol}} # each outside module's internal names the package reads on purpose
 end
 
-function ReachesInternal(; allowed::Tuple = ())
+function ReachesInternal(; @nospecialize(allowed::Tuple = ()))
     modules = Module[]
     named = Tuple{Module,Symbol}[]
     for entry in allowed
@@ -289,7 +290,7 @@ function run(@nospecialize(check::AbstractFields), ctx)
 end
 kinds(::AbstractFields) = (:abstract_field => :advisory, :stale_allowance => :error)
 
-run(check::ReaderSet, ctx) =
+run(@nospecialize(check::ReaderSet), @nospecialize(ctx)) =
     check_reader_set(package_modules(ctx), check.super, check.required; sites = ctx.sites)
 kinds(::ReaderSet) = (:reader_set => :error,)
 

@@ -149,4 +149,4 @@ function package_modules(root::Module, mods)
     end
     unique!(loaded)
 end
-package_modules(ctx) = package_modules(ctx.root, ctx.mods)
+package_modules(@nospecialize(ctx)) = package_modules(ctx.root, ctx.mods)

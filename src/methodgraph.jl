@@ -52,7 +52,7 @@ end
 
 """The calls between methods reached from `entries`, each a `Core.MethodInstance` or a `(function, argument types)`
 pair. Only methods `modules` define expand; `defined` lists them, and `values` names an unknown callee's functions."""
-function method_graph(entries, modules, values, defined)
+function method_graph(@nospecialize(entries), modules, values, defined)
     landings = CallLandings(modules, values, defined)
     previous = walk_methods(entries, landings)
     # unbounded: inference reads a callee it already holds more precisely than one it meets mid-walk, so a walk can
@@ -64,7 +64,7 @@ function method_graph(entries, modules, values, defined)
     end
 end
 
-function walk_methods(entries, landings::CallLandings)
+function walk_methods(@nospecialize(entries), landings::CallLandings)
     edges = Dict{Method,Set{Method}}()
     typed = Dict{Method,Vector{Core.CodeInfo}}()
     pending = Core.MethodInstance[]
@@ -402,7 +402,7 @@ end
 
 applied_name(_code, @nospecialize(::Any)) = nothing
 
-function named_callee(code, statement)
+function named_callee(code, @nospecialize(statement))
     call = call_expression(statement)
     isnothing(call) && return nothing
     args = call.args

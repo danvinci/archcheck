@@ -88,9 +88,10 @@ function is_generated(method::Method)
     isempty(params) && return false
     ft = params[1]
     ft === typeof(Core.kwcall) && return true
-    # A callable bound by a type variable, `(f::F)(x) where F`, has no function name to read.
-    ft isa DataType || return false
-    is_generated_function_type(ft)
+    # A closure over typed captures is a `UnionAll`; a callable bound by a type variable names no function to read
+    body = declared_datatype(ft)
+    isnothing(body) && return false
+    is_generated_function_type(body)
 end
 
 # `nameof` and `parentmodule` on a function infer as untyped, so each assert selects one method.
@@ -215,9 +216,12 @@ end
 """Runs the workload, a zero-argument callable, once, and reads which of the package's methods it compiled. Returns
 what the run left in the method table and the method lists the same walk of the table read. The gate calls it before
 it walks the method graph."""
-function observe(workload, ctx)
+function observe(@nospecialize(workload), @nospecialize(ctx))
     modules = package_modules(ctx)
-    elapsed = @elapsed workload()
+    elapsed = @elapsed begin
+        workload()
+        nothing
+    end
     # The workload can define methods after the caller's world began, so the table is read in the latest one.
     table = Base.invokelatest(read_run_methods, modules)::RunMethods
     observed = Observation(table.reached, table.specializations, elapsed)
