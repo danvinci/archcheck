@@ -31,5 +31,6 @@ const CHECKS = (
     UndefinedGlobals(),
     PairwiseConcat(),
     LiteralTableClones(),
+    ConstantKeyNamedTuples(),
 )
 

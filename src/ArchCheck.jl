@@ -40,6 +40,8 @@ include("checks_clones.jl")
 include("checks_tuple_iterations.jl")
 include("checked_roots.jl")
 include("checks_untyped_values.jl")
+include("checks_written_any.jl")
+include("checks_string_payloads.jl")
 include("checks_generator_tuples.jl")
 include("checks_generator_returns.jl")
 include("checks_named_tuples.jl")
@@ -55,12 +57,16 @@ include("checks_untyped_task_results.jl")
 include("checks_untyped_parses.jl")
 include("checks_untyped_invokelatest.jl")
 include("checks_untyped_nospecialize.jl")
+include("checks_constant_key_named_tuples.jl")
+include("checks_dynamic_named_tuples.jl")
 include("checks_closure_arguments.jl")
 include("checks_readers.jl")
 include("checks_own_types.jl")
 include("checks_import_allowlist.jl")
 include("checks_taker_allowlist.jl")
 include("checks_holder_allowlist.jl")
+include("checks_named_tuple_fields.jl")
+include("checks_sentinel_returns.jl")
 include("catalog.jl")
 include("gate.jl")
 
@@ -76,6 +82,8 @@ export CallerAllowlist, Independent, ReaderSet, InferredCalls, OptAnalysis, OptE
 export UnreachedMethods, UnreadWaits, UntypedTaskResults, UntypedParses, UntypedInvokelatest
 export UntypedNospecializeCalls, ClosureArguments
 export UntypedValues, GeneratorTuples, GeneratorReturns, NamedTupleCrossings, OpenAssertions, OpenReturns
+export NamedTupleFields, SentinelReturns, ConstantKeyNamedTuples, DynamicNamedTuples
+export WrittenAny, StringPayloads
 export OwnTypeMethods, ImportAllowlist, TakerAllowlist, HolderAllowlist
 export UndefinedGlobals, PairwiseConcat, LiteralTableClones
 export Derived, PriorRun
