@@ -18,7 +18,7 @@ include("derived.jl")
 include("joins.jl")
 include("workload.jl")
 
-export exercise, twin_name
+export exercise, twin_name, sentinel_miss
 # stale_export: the name is exported and has no definition
 export never_defined
 

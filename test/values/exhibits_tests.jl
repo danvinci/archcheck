@@ -15,9 +15,11 @@ const PLANTED = Set{Tuple{String,String,String}}([
     ("boxed_capture", "src/shape/plants.jl", "boxed_total"),
     ("cache_key", "src/shape/derived.jl", "make_span"),
     ("closure_argument", "src/shape/plants.jl", "closure_tagged"),
+    ("constant_key_named_tuple", "src/shape/plants.jl", "constant_key_record"),
     ("cycle", "", ""),
     ("dead_code", "src/shape/plants.jl", "never_called"),
     ("duplicate_owner", "", "twin_name"),
+    ("dynamic_named_tuple", "src/shape/plants.jl", "dynamic_record"),
     ("expression_clone", "src/shape/clones.jl", "clone_left"),
     ("extract_candidate", "src/shape/sinks.jl", ""),
     ("file_backedge", "src/shape/rank.jl", "src/shape/later.jl"),
@@ -32,6 +34,7 @@ const PLANTED = Set{Tuple{String,String,String}}([
     ("missing_include", "src/shape/Shape.jl", "absent_piece.jl"),
     ("module_piracy", "src/shape/plants.jl", "identity"),
     ("named_tuple_crossing", "src/shape/plants.jl", "make_record"),
+    ("named_tuple_field", "src/shape/plants.jl", "RecordBox.entry"),
     ("nonliteral_include", "src/shape/Shape.jl", ""),
     ("open_assertion", "src/shape/plants.jl", "open_hold"),
     ("private_extension", "src/shape/plants.jl", "Low.extend_me"),
@@ -43,6 +46,7 @@ const PLANTED = Set{Tuple{String,String,String}}([
     ("runtime_dispatch", "src/shape/plants.jl", "boxed_total(::Int64)"),
     ("runtime_dispatch", "src/shape/plants.jl", "runtime_plant(::Function, ::Int64)"),
     ("second_producer", "src/shape/derived.jl", "again_span"),
+    ("sentinel_return", "src/shape/plants.jl", "sentinel_miss"),
     ("sibling_edge", "src/low/Low.jl", "Shape"),
     ("sibling_edge", "src/shape/Shape.jl", "Low"),
     ("sibling_edge", "src/shape/plants.jl", "Low"),
@@ -57,6 +61,7 @@ const PLANTED = Set{Tuple{String,String,String}}([
     ("stale_import", "src/Exhibits.jl", "run_logic"),
     ("stale_export", "src/shape/Shape.jl", "never_defined"),
     ("storage_overload", "src/shape/plants.jl", "store_copy"),
+    ("string_payload", "src/shape/plants.jl", "string_record"),
     ("tuple_iteration", "src/shape/plants.jl", "flat_parts"),
     ("tuple_return", "src/shape/plants.jl", "triple"),
     ("type_branch", "src/shape/plants.jl", "pick_type:value"),
@@ -89,6 +94,7 @@ const PLANTED = Set{Tuple{String,String,String}}([
     ("unused_argument", "src/shape/sinks.jl", "sink_c:brick"),
     ("unreached_method", "src/shape/plants.jl", "never_called"),
     ("unread_wait", "src/shape/joins.jl", "drops"),
+    ("written_any", "src/shape/plants.jl", "open_any"),
 ])
 
 @testset "exhibits: the gate reports the planted set" begin

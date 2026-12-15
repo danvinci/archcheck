@@ -18,6 +18,8 @@ const NOT_APPLICABLE = (
     (TakerAllowlist, "no type of the package is closed to a list of definitions"),
     (HolderAllowlist, "no type of the package is closed to a list of holders"),
     (ClosureArguments, "no tag-sensitive callee is configured for this package"),
+    (WrittenAny, "ArchCheck inspects arbitrary loaded Julia types and lowered CodeInfo arrays, which require Any"),
+    (StringPayloads, "ArchCheck indexes parsed files and sites by repo-relative path strings"),
 )
 
 function exhibit_workload()
@@ -83,9 +85,14 @@ function exhibit_checks()
     push!(active, OptAnalysis(corpus))
     push!(active, UnreachedMethods())
     push!(active, UntypedValues())
+    push!(active, WrittenAny())
+    push!(active, StringPayloads())
     push!(active, GeneratorTuples())
     push!(active, GeneratorReturns())
     push!(active, NamedTupleCrossings())
+    push!(active, NamedTupleFields())
+    push!(active, SentinelReturns())
+    push!(active, DynamicNamedTuples())
     push!(active, OpenAssertions())
     push!(active, UntypedTaskResults())
     push!(active, UntypedParses())
@@ -211,6 +218,9 @@ function static_checks()
     push!(active, GeneratorTuples())
     push!(active, GeneratorReturns())
     push!(active, NamedTupleCrossings())
+    push!(active, NamedTupleFields())
+    push!(active, SentinelReturns(allowed = (("src/workload.jl", :PriorRun),)))
+    push!(active, DynamicNamedTuples())
     push!(active, OpenAssertions())
     push!(active, UntypedTaskResults())
     push!(active, UntypedParses())

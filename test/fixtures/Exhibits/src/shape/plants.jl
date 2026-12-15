@@ -114,6 +114,16 @@ function open_list()
     []
 end
 
+# written_any: bare Any written outside a type bound
+function open_any(x::Any)
+    x
+end
+
+# string_payload: a Dict{String,V} with a non-String value type
+function string_record()
+    Dict{String,Int}()
+end
+
 # untyped_parse: a parse with no target type builds its value on Any
 function read_report(text::String)
     JSON.parse(text)
@@ -149,6 +159,29 @@ end
 # named_tuple_crossing: the workload's file keeps this record
 function make_record(x::Int)
     (; count = x)
+end
+
+# named_tuple_field: a concrete struct storing a NamedTuple field
+struct RecordBox
+    entry::@NamedTuple{count::Int}   # unnamed record stored in a struct field
+end
+
+# sentinel_return: a published function returning a literal sentinel
+function sentinel_miss(x::Int)
+    x > 0 && return x
+    nothing
+end
+
+# constant_key_named_tuple: a comprehension with a constant literal key into NamedTuple
+function constant_key_record(xs::Vector{Int})
+    record = NamedTuple([:item => x for x in xs])::@NamedTuple{item::Int}
+    record.item
+end
+
+# dynamic_named_tuple: an unparameterized NamedTuple(itr) call builds an abstract NamedTuple
+function dynamic_record(pairs::Vector{Pair{Symbol,Int}})
+    record = NamedTuple(pairs)
+    length(record)
 end
 
 # reader_set: a concrete subtype with no method for the reader
