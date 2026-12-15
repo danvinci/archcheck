@@ -33,7 +33,7 @@ By default (`ArchCheck.CHECKS`), the gate enforces nine invariants:
 - **Exports and globals are owned, defined, and used** (`OwnerUniqueness`, `StaleExports`, `BlanketExports`, `DeadCode`, `UndefinedGlobals`). Each exported name has one owner and a live definition, with no wholesale exports; names marked only `public` are distinct from exports. Every package function is reached from an entry point (exports and `public` names count unless `public_is_entry = false`), and lowered methods read no undefined `GlobalRef` in their own module.
 - **Types and dispatch stay concrete** (`AbstractFields`, `OpenReturns`, `BoxedCaptures`, `TypeBranches`). Struct fields hold concrete types, judged per container element type and union member (`AbstractFields(allowed = (("src/parts.jl", :Assembly, :parts),))` permits deliberate open fields). Declared return types on Base and Core containers or records name their element types (`OpenReturns`). Closures box no captured local (`BoxedCaptures`), and methods avoid runtime type tests on specialized parameters or multi-branch `if`/`elseif` type-test chains on locals (`TypeBranches`).
 - **Every binding is read** (`UnusedBindings`: `unused_argument`, `unused_local`, `ignored_parameter`). Named arguments and locals are read, and no positional slot is ignored across every method of a function under one declared type. Leading `_` names, single-`throw` stubs, and names referenced by macro expansions are exempt.
-- **Shapes and idioms stay simple** (`TupleReturns`, `TupleIterations`, `PairwiseConcat`, `ExpressionClones`, `LiteralTableClones`, `StorageOverloads`). Functions avoid bare tuples of three or more slots, `Iterators.flatten` over `Tuple` or `NamedTuple`, pairwise concatenation via `reduce(vcat/hcat, ...; init = ...)` or `foldl`/`foldr`, duplicated expressions or statement sequences across methods, `const` literal tables copied from `src/` into entry scripts, and identical methods specialized on multiple array storage types.
+- **Shapes and idioms stay simple** (`TupleReturns`, `TupleIterations`, `PairwiseConcat`, `ConstantKeyNamedTuples`, `ExpressionClones`, `LiteralTableClones`, `StorageOverloads`). Functions avoid bare tuples of three or more slots, `Iterators.flatten` over `Tuple` or `NamedTuple`, pairwise concatenation via `reduce(vcat/hcat, ...; init = ...)` or `foldl`/`foldr`, `NamedTuple(...)` over a comprehension or generator with a constant key, duplicated expressions or statement sequences across methods, `const` literal tables copied from `src/` into entry scripts, and identical methods specialized on multiple array storage types.
 
 Configured rules join through `checks = (ArchCheck.CHECKS..., ...)`:
 
@@ -45,7 +45,10 @@ Configured rules join through `checks = (ArchCheck.CHECKS..., ...)`:
 | `ReaderSet` | Concrete subtype missing a method for a required reader. |
 | `OptAnalysis` | Listed entry call whose inferred code performs runtime dispatch or boxes a local. |
 | `InferredCalls` | Call matching no method at inferred argument types (`failing_call`), or a discarded pure non-throwing call (`dropped_value`). |
-| `NamedTupleCrossings` | Top-level function returning a named tuple literal kept across files without immediate destructuring (`allowed` permits exceptions). |
+| `NamedTupleCrossings` | Top-level function returning a named tuple literal or `NamedTuple(...)` call that is exported or `public`, nests another named tuple across files, or is kept by another file without immediate destructuring (`allowed` permits exceptions). |
+| `NamedTupleFields` | Concrete struct field whose declared type stores a `NamedTuple` (`allowed` permits exceptions). |
+| `SentinelReturns` | Exported or `public` function returning a literal sentinel (`nothing`, `Inf`, `-Inf`, `NaN`, `missing`), optionally scoped to module subtrees (`allowed` permits exceptions). |
+| `DynamicNamedTuples` | Read value of an unparameterized one-argument `NamedTuple(itr)` call without a type assertion (`allowed` permits exceptions). |
 | `OpenAssertions` | Type assertion in a method body naming a parametric concrete type without its parameters (such as `::Vector` or `::Wrapper`). |
 | `UnreadWaits` | Discarded `fetch`, task `wait` resolved through `entries`, `fetch`/`wait` passed to an unread call or `foreach`, or an `@sync` block. |
 | `UntypedTaskResults` | Read value of `fetch(t)`, `fetch.(ts)`, `map(fetch, ts)`, or `asyncmap(...)` without a type assertion or typed comprehension. |
@@ -54,6 +57,8 @@ Configured rules join through `checks = (ArchCheck.CHECKS..., ...)`:
 | `UntypedNospecializeCalls` | Read value of a call or broadcast to a method's own `@nospecialize` parameter without a type assertion or typed comprehension (`allowed` permits exceptions). |
 | `ClosureArguments` | Inline closure (`do`, `->`, `function (...)`, including `let`/`begin` wrappers) or local closure binding passed as a positional argument to a configured callee such as `ForwardDiff.derivative` (`allowed` permits exceptions). |
 | `UntypedValues` | Empty `[]`, `Dict()`, `Set()`, or `IdDict()` literal with no element type, in `src/` and any directory listed in `dirs`. |
+| `WrittenAny` | Bare `Any` written outside `<:` or `>:` type bounds and quoted code, in `src/` and any directory listed in `dirs`. |
+| `StringPayloads` | `Dict{String,V}` type with a non-`String` value type, in `src/` and any directory listed in `dirs`. |
 | `GeneratorTuples` | `Tuple(x)` over a generator or comprehension where inference cannot determine tuple length. |
 | `GeneratorReturns` | Top-level function returning a generator directly. |
 | `ImportAllowlist` | Reference from a listed module's subtree to a package module outside its allowed subtrees (unused entries report `stale_allowance`). |
