@@ -60,10 +60,13 @@ include("checks_untyped_nospecialize.jl")
 include("checks_constant_key_named_tuples.jl")
 include("checks_dynamic_named_tuples.jl")
 include("checks_closure_arguments.jl")
+include("checks_closure_named_tuples.jl")
 include("checks_readers.jl")
 include("checks_own_types.jl")
 include("checks_import_allowlist.jl")
 include("checks_taker_allowlist.jl")
+include("checks_union_tuple_signatures.jl")
+include("checks_specialization_budget.jl")
 include("checks_holder_allowlist.jl")
 include("checks_named_tuple_fields.jl")
 include("checks_sentinel_returns.jl")
@@ -81,6 +84,7 @@ export OneProducer, CacheKeys, CachedCalls, DerivedReaders
 export CallerAllowlist, Independent, ReaderSet, InferredCalls, OptAnalysis, OptEntry
 export UnreachedMethods, UnreadWaits, UntypedTaskResults, UntypedParses, UntypedInvokelatest
 export UntypedNospecializeCalls, ClosureArguments
+export SpecializationBudget, ClosureNamedTuples, UnionTupleSignatures
 export UntypedValues, GeneratorTuples, GeneratorReturns, NamedTupleCrossings, OpenAssertions, OpenReturns
 export NamedTupleFields, SentinelReturns, ConstantKeyNamedTuples, DynamicNamedTuples
 export WrittenAny, StringPayloads
