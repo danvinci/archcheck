@@ -141,17 +141,10 @@ function body_mentions_var(body::JS.SyntaxNode, vars::Set{Symbol})
     subtree_mentions_var(body, vars)
 end
 
-# The type name a `where` body applies, `Wrapper` in `Wrapper{M}`; the body itself when it applies none
-function where_body_head(body::JS.SyntaxNode)
-    JS.kind(body) == K"curly" || return body
-    children = child_nodes(body)
-    child_count(children) >= 1 ? first(children) : body
-end
-
 # Whether a `where` body heads a concrete parametric type or `@NamedTuple` unshadowed by a local
 function is_concrete_where_body(scan::FileScan, home::Module, body::JS.SyntaxNode, vars::Set{Symbol})
     is_namedtuple_macro(body) && return true
-    head = where_body_head(body)
+    head = curly_head(body)
     root_ident = path_root(head)
     root_name = node_symbol(root_ident)
     !isnothing(root_name) && root_name in vars && return false
@@ -222,7 +215,7 @@ function open_return_heads(scan::FileScan, home::Module, declared::JS.SyntaxNode
     if JS.kind(declared) == K"where"
         body, _ = strip_where_clauses(declared)
         is_namedtuple_macro(body) && return Any[NamedTuple]
-        head = where_body_head(body)
+        head = curly_head(body)
         return Any[written_type(home, head)]
     end
     resolved = written_type(home, declared)

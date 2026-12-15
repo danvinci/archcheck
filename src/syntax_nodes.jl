@@ -228,6 +228,13 @@ function unwrapped_value(node)
     current
 end
 
+# The applied head of `T{P}`, or `node` itself when it carries no parameters
+function curly_head(node::JS.SyntaxNode)
+    JS.kind(node) == K"curly" || return node
+    parts = child_nodes(node)
+    child_count(parts) >= 1 ? first(parts) : node
+end
+
 # The value each child carries: a keyword's right-hand side, otherwise the child.
 function value_children(node)
     values = JS.SyntaxNode[]

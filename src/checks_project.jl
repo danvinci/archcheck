@@ -91,6 +91,18 @@ function stale_finding(index, root, pair, detail, evidence)
     Finding(mod, :stale_allowance, path, symbol, 0, detail, evidence)
 end
 
+# Whether `name` owned by `owner` is exported or declared public by its owning module or re-exported by a package module
+function is_published_name(root::Module, modules::Vector{Module}, owner::Symbol, name::Symbol)
+    producing = loaded_module(root, owner)
+    isnothing(producing) && return false
+    Base.ispublic(producing, name) && return true
+    for mod in modules
+        Base.ispublic(mod, name) || continue
+        binding_owner(mod, name) === producing && return true
+    end
+    false
+end
+
 # Filters allowed `(file, name)` sites and appends a `:stale_allowance` finding for each unused pair
 function filter_allowed_definitions(index::SourceIndex, root::Module, found::Vector{Finding},
                                     allowed::Vector{Tuple{String,Symbol}}, detail_of::F) where {F}

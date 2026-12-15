@@ -93,3 +93,58 @@ end
     @test stale.mod === :Records
     @test (:stale_allowance => :error) in ArchCheck.kinds(NamedTupleCrossings())
 end
+
+const RECORD_CONTRACTS = load_package("RecordContracts", """
+export exported_flat, exported_call
+public public_flat
+include("build.jl")
+include("consume.jl")
+""", [
+    "build.jl" => """
+    exported_flat(x) = (; a = x)
+    public_flat(x) = (; b = x)
+    exported_call(xs) = NamedTuple{(:first, :second)}((xs[1], xs[2]))
+    nested_inline(x) = (; ear = (; web = x, flange = 2x))
+    function nested_local(x)
+        inner = (; web = x, flange = 2x)
+        (; right = inner, left = inner)
+    end
+    nested_multi(::Int) = (; ear = 1)
+    nested_multi(::Float64) = (; ear = (; web = 1.0))
+    call_crossing(pairs) = NamedTuple(pairs)
+    call_destructured(x) = NamedTuple{(:v,)}((x,))
+    local_only_nested(x) = (; inner = (; x))
+    local_only_reader(x) = local_only_nested(x).inner.x
+    """,
+    "consume.jl" => """
+    function read_all(x)
+        (; a) = exported_flat(x)
+        (; b) = public_flat(x)
+        (; ear) = nested_inline(x)
+        (; right, left) = nested_local(x)
+        (; ear) = nested_multi(x)
+        (; v) = call_destructured(x)
+        kept = call_crossing([:a => x])
+        (a, b, ear, right, left, v, kept)
+    end
+    """,
+])
+
+@testset "published, nested and NamedTuple-call producers are caught even when destructured in the same module" begin
+    ctx = case_context(RECORD_CONTRACTS)
+    found = ArchCheck.run(NamedTupleCrossings(), ctx)
+    consume_path = joinpath("src", "consume.jl")
+    rows = evidence_rows(found, :fields, :called_in, :published, :nested)
+    @test rows == [(:named_tuple_crossing, "call_crossing", "", consume_path, "false", "false"),
+                   (:named_tuple_crossing, "exported_call", "first,second", "", "true", "false"),
+                   (:named_tuple_crossing, "exported_flat", "a", "", "true", "false"),
+                   (:named_tuple_crossing, "nested_inline", "ear", consume_path, "false", "true"),
+                   (:named_tuple_crossing, "nested_local", "right,left", consume_path, "false", "true"),
+                   (:named_tuple_crossing, "nested_multi", "ear", consume_path, "false", "true"),
+                   (:named_tuple_crossing, "public_flat", "b", "", "true", "false")]
+    build_path = joinpath("src", "build.jl")
+    allowed = ((build_path, :exported_flat), (build_path, :nested_local))
+    trimmed = ArchCheck.run(NamedTupleCrossings(; allowed), ctx)
+    symbols = sort!([finding.symbol for finding in trimmed])
+    @test symbols == ["call_crossing", "exported_call", "nested_inline", "nested_multi", "public_flat"]
+end
