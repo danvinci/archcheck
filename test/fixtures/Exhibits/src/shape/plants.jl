@@ -146,6 +146,23 @@ function closure_tagged(value::Int)
     tagged_eval(x -> x + 1, value)
 end
 
+# closure_named_tuple: the record's type holds the closure's, so its reader compiles per closure
+read_ops(ops) = ops.lay(1)
+
+function closure_record(value::Int)
+    read_ops((; lay = x -> x + value))
+end
+
+# union_tuple_signature: four slots of two types each admit sixteen combinations
+function mixed_corners(corners::NTuple{4,Union{Int,Float64}})
+    length(corners)
+end
+
+# specialization_budget: the workload calls this with seven argument types
+function wide_echo(value)
+    value
+end
+
 # generator_tuple: a Tuple whose length only the run knows
 function counted_steps(n::Int)
     Tuple(step for step in 1:n)

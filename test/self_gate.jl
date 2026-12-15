@@ -99,6 +99,9 @@ function exhibit_checks()
     push!(active, UntypedInvokelatest())
     push!(active, UntypedNospecializeCalls())
     push!(active, ClosureArguments((Exhibits.Shape.tagged_eval,)))
+    push!(active, ClosureNamedTuples())
+    push!(active, UnionTupleSignatures())
+    push!(active, SpecializationBudget())
     push!(active, OwnTypeMethods(Exhibits.Contracts))
     push!(active, ImportAllowlist(Exhibits.Contracts => ()))
     takers = (("src/contracts/Contracts.jl", :scaled), ("src/contracts/Contracts.jl", :run_logic))
@@ -193,11 +196,14 @@ end
 const READ_INTERNALS = (Base, Core, Base.Compiler, Base.IRShow, Base.Docs, Exhibits, Exhibits.Low, Exhibits.Shape,
                         Exhibits.Contracts)
 
-# A type the scan reads off the analysed code can be any type, so the steps that carry one hold it open
+# A type or callable the scan reads off the analysed code can be any value, so the structs holding one stay open
 const OPEN_TYPE_FIELDS = (
     ("src/read_types.jl", :IteratedStep, :source),
     ("src/read_types.jl", :TupleStep, :source),
     ("src/read_types.jl", :Deferred, :result),
+    ("src/checks_readers.jl", :DerivedItem, :producer),
+    ("src/checks_readers.jl", :DerivedItem, :readers),
+    ("src/checks_readers.jl", :DerivedItem, :converters),
 )
 
 function static_checks()
@@ -226,6 +232,8 @@ function static_checks()
     push!(active, UntypedParses())
     push!(active, UntypedInvokelatest())
     push!(active, UntypedNospecializeCalls())
+    push!(active, ClosureNamedTuples())
+    push!(active, UnionTupleSignatures())
     readers = ((ArchCheck.run, Tuple{Any}), (ArchCheck.kinds, Tuple{}))
     push!(active, ReaderSet(Check, readers))
     push!(active, self_opt())
@@ -234,7 +242,7 @@ end
 
 function self_checks()
     static = static_checks()
-    (static..., UnreachedMethods())
+    (static..., UnreachedMethods(), SpecializationBudget())
 end
 
 # The tests are an entry dir, so they too may reach only exported and public names.
