@@ -78,9 +78,9 @@ end
 
 is_open_position(@nospecialize(::Any), ::Any) = false
 
-is_container_type(::Type{<:AbstractDict}) = true
-is_container_type(::Type{<:AbstractArray}) = true
-is_container_type(::Type{<:AbstractSet}) = true
+is_container_type(@nospecialize(::Type{<:AbstractDict})) = true
+is_container_type(@nospecialize(::Type{<:AbstractArray})) = true
+is_container_type(@nospecialize(::Type{<:AbstractSet})) = true
 is_container_type(@nospecialize(::Any)) = false
 
 # A container's own element type decides: a concrete element closes it whatever that element holds.

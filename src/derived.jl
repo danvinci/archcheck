@@ -11,7 +11,11 @@ struct Derived{P,K,C<:Union{Nothing,Symbol},R<:Tuple,V<:Tuple}
     converters::V    # functions allowed to convert the value or pass it on as a bare number
 end
 
-function Derived(producer; key = nothing, cache = nothing, readers = (), converters = ())
+function Derived(@nospecialize(producer);
+                 @nospecialize(key = nothing),
+                 cache = nothing,
+                 @nospecialize(readers = ()),
+                 @nospecialize(converters = ()))
     reader_tuple = Tuple(readers)
     converter_tuple = Tuple(converters)
     Derived(producer, key, cache, reader_tuple, converter_tuple)

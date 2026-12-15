@@ -46,7 +46,7 @@ mutable struct MixState
     const scan::FileScan                    # the index record naming each identifier's local
 end
 
-function absorb!(state, token)
+function absorb!(state, @nospecialize(token))
     state.primary = hash(token, state.primary)
     state.secondary = hash(token, state.secondary)
 end

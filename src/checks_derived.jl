@@ -16,7 +16,7 @@ function run(::OneProducer, ctx)
     second_producer_findings(ctx)
 end
 
-function run(::CacheKeys, ctx)
+function run(::CacheKeys, @nospecialize(ctx))
     isempty(ctx.derived) && return Finding[]
     found = Finding[]
     for declared in ctx.derived
@@ -367,7 +367,7 @@ function emit_cache!(found, producer_name, problem, anchor, evidence)
     push!(found, finding)
 end
 
-function append_cache!(found, declared, index, recorded, pkg)
+function append_cache!(found, @nospecialize(declared), index, recorded, pkg)
     owned = function_forms(index, recorded, declared.producer)
     isempty(owned) && return
     anchor = argmin(form_place, owned)

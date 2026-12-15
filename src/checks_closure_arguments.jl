@@ -6,7 +6,8 @@ struct ClosureArguments{C<:Tuple,A<:NTuple{N,Tuple{String,Symbol}} where N} <: C
     allowed::A   # (repo-relative path, definition name) pairs allowed to pass a closure on purpose
 end
 
-function ClosureArguments(callees::Tuple; allowed = ())
+function ClosureArguments(@nospecialize(callees::Tuple);
+                          allowed = ())
     isempty(callees) && throw(ArgumentError("ClosureArguments needs one or more callees"))
     any(isnothing, callees) && throw(ArgumentError("ClosureArguments callees must not include nothing"))
     pairs = definition_pairs(allowed)
