@@ -105,7 +105,7 @@ end
 
 # Filters allowed `(file, name)` sites and appends a `:stale_allowance` finding for each unused pair
 function filter_allowed_definitions(index::SourceIndex, root::Module, found::Vector{Finding},
-                                    allowed::Vector{Tuple{String,Symbol}}, detail_of::F) where {F}
+                                    allowed::Vector{Tuple{String,Symbol}}, @nospecialize(detail_of))
     listed = Set(allowed)
     seen = Set{Tuple{String,Symbol}}((finding.file, Symbol(finding.symbol)) for finding in found)
     kept = filter(finding -> !((finding.file, Symbol(finding.symbol)) in listed), found)
@@ -126,7 +126,7 @@ function stale_caller_finding(index, root, pair, callees)
     stale_finding(index, root, pair, detail, evidence)
 end
 
-function run(check::CallerAllowlist, ctx)
+function run(@nospecialize(check::CallerAllowlist), @nospecialize(ctx))
     findings = Finding[]
     for prefix in check.exempt_dirs
         require_covered(ctx.index, prefix)

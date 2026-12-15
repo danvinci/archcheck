@@ -8,14 +8,14 @@ struct OptEntry{F, A<:Tuple}
     symbol::String                      # Finding.symbol; includes the signature so Dual and Float64 stay distinct
 end
 
-function entry_symbol(f, ::Type{T}) where {T <: Tuple}
-    args = join(("::" * type_text(p) for p in T.parameters), ", ")
+function entry_symbol(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}))
+    args = join(("::" * type_text(p) for p in argtypes.parameters), ", ")
     "$(nameof(f))($args)"
 end
 
-function OptEntry(f::F, argtypes::Type{A}) where {F, A<:Tuple}
+function OptEntry(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}))
     symbol = entry_symbol(f, argtypes)
-    OptEntry{F,A}(f, argtypes, symbol)
+    OptEntry{Core.Typeof(f),argtypes}(f, argtypes, symbol)
 end
 
 """Configured through `gate(...; checks)` with a corpus of concrete calls. A call whose inferred code dispatches at runtime, or boxes a captured local, is a finding. An empty corpus reports nothing."""
@@ -33,7 +33,7 @@ end
 
 # Each frame inference reaches from the entry, inferred again as its own frame. A judged frame counts each live call its
 # optimized code leaves to runtime dispatch and each local its typed code boxes; a constant result counts neither
-function opt_counts(entry::OptEntry, modules, interp)
+function opt_counts(@nospecialize(entry::OptEntry), modules, interp)
     root = method_instance_at(entry.f, entry.argtypes)
     pending = Core.MethodInstance[root]
     seen = Base.IdSet{Core.MethodInstance}()

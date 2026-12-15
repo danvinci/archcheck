@@ -41,7 +41,7 @@ end
 
 # The methods a statement's `wait` call can take at the argument types inference holds there; nothing for a statement
 # that calls no `wait`, and none when inference holds no type for an argument. `kwcall` names its callee in argument 3.
-function waited_methods(code, statement)
+function waited_methods(code, @nospecialize(statement))
     call = call_expression(statement)
     isnothing(call) && return nothing
     args = call.args

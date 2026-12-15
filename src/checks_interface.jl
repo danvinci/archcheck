@@ -311,7 +311,8 @@ function has_matching_method(reader, members::Type, extras::Type{<:Tuple})
 end
 
 # Every concrete subtype of `super` answers each (reader, extra-argument types) pair, including inherited methods.
-function check_reader_set(mods, super::Type, required; sites = Dict{Tuple{Symbol,Symbol},Tuple{String,Int}}())
+function check_reader_set(mods, @nospecialize(super::Type), @nospecialize(required);
+                          sites = Dict{Tuple{Symbol,Symbol},Tuple{String,Int}}())
     findings = Finding[]
     seen = Base.IdSet{Type}()
     for home in mods, name in names(home; all = true)

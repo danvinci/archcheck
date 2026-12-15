@@ -3,7 +3,7 @@
 """Configured through `gate(...; checks)` with pairs of a type and the struct types allowed to hold it. A field of a concrete struct the package defines is a finding when its stored type holds the type and the struct is not listed. A stored type holds it when it is the type, a subtype or an instance of it, a type variable bounded by one, a union with such a member, a Vararg of one, or a datatype with such a parameter at any depth, so `Vector{T}` and `Dict{Symbol,Vector{T}}` hold `T`. A listed holder stands for every instance of its struct, and a struct is judged once, under its own name. A listed holder with no field holding the type is a stale allowance"""
 struct HolderAllowlist <: Check
     allowed::Vector{Pair{Type,Vector{Core.TypeName}}}   # each held type -> the structs whose fields may hold it
-    function HolderAllowlist(pairs::Pair...)
+    function HolderAllowlist(@nospecialize(pairs::Pair...))
         isempty(pairs) && throw(ArgumentError("HolderAllowlist needs one or more type => allowed holder pairs"))
         listed = Pair{Type,Vector{Core.TypeName}}[]
         for (held, holders) in pairs
