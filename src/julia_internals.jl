@@ -259,6 +259,9 @@ function type_text(@nospecialize(type))
     sprint(show, type; context)
 end
 
+"""The declared type of `home`'s binding `name` as evidence prints it, `Any` when untyped, from `Core.get_binding_type`"""
+type_text(home::Module, name::Symbol) = type_text(Core.get_binding_type(home, name))
+
 """A path loaded code recorded, repo-relative like an indexed site. A system image records a stdlib's files at the
 build machine's path; `Base.fixup_stdlib_path` maps them to this installation."""
 function recorded_path(file, repo)

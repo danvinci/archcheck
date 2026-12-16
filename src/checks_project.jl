@@ -15,6 +15,24 @@ function definition_pairs(written)
     end
 end
 
+# Validates optional module subtrees for duplicates before storing them on a check
+function checked_subtrees(@nospecialize(modules::Tuple), label::String)
+    allunique(modules) || throw(ArgumentError("$label names a module twice: $modules"))
+    modules
+end
+
+# Package modules covered by optional module subtrees; empty selects every package module
+function scoped_modules(ctx, @nospecialize(checked::Tuple), label::String)
+    modules = package_modules(ctx)
+    roots = collect(Module, checked)
+    for mod in roots
+        mod in modules || throw(ArgumentError("$label names $mod, which is not one of the package's modules"))
+    end
+    isempty(roots) && return modules
+    in_subtree(mod) = any(root_mod -> encloses(root_mod, mod), roots)
+    filter(in_subtree, modules)
+end
+
 function CallerAllowlist(callees, allowed, exempt_dirs = ())
     names = ntuple(position -> Symbol(callees[position]), length(callees))
     pairs = definition_pairs(allowed)

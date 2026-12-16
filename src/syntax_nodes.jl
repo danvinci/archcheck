@@ -83,6 +83,10 @@ end
 # A node that runs one of its arms by its test: an if, an elseif, a ternary.
 is_branch_kind(kind) = kind == K"if" || kind == K"elseif" || kind == K"?"
 
+# A syntax boundary that opens a fresh callable, macro, quoted or module scope
+is_scope_boundary(kind) = kind == K"function" || kind == K"->" || kind == K"do" || kind == K"macro" ||
+                          kind == K"quote" || kind == K"module"
+
 function source_line(node::JS.SyntaxNode)
     location = JS.source_location(node)
     Int(location[1])
