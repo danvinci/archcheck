@@ -233,3 +233,32 @@ end
 function never_called()
     1
 end
+
+# cartesian_break: break exits every iterator of the multi-variable for loop
+function cartesian_stop(limit::Int)
+    hit = 0
+    for outer in 1:limit, inner in 1:limit
+        if outer + inner > limit
+            hit = outer
+            break
+        end
+    end
+    hit
+end
+
+# catch_block: try ... catch intercepts exceptions
+function swallow_error(value::Int)
+    try
+        value + 1
+    catch
+        0
+    end
+end
+
+# mutable_struct: concrete struct declared mutable
+mutable struct MutableCounter
+    count::Int   # mutable tally incremented outside the constructor
+end
+
+# mutable_global: non-const module binding
+mutable_tally = 0

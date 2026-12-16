@@ -71,5 +71,9 @@ function exercise()
     piece = Piece(1, 1)
     span = again_span(piece)
     pass_span(span)
+    cartesian_stop(3)
+    swallow_error(1)
+    counter = MutableCounter(1)
+    counter.count + mutable_tally
     0
 end

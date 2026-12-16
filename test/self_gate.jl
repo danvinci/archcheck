@@ -37,6 +37,7 @@ function exhibit_workload()
     invoke(Exhibits.Shape.Tag, wide, narrow)
     invoke(Exhibits.Shape.PlainItem, wide, narrow)
     invoke(Exhibits.Shape.Loose, wide, narrow)
+    invoke(Exhibits.Shape.MutableCounter, wide, narrow)
     pair = Tuple{Any, Any}
     invoke(Exhibits.Shape.Piece, pair, narrow, narrow)
     span = invoke(Exhibits.Shape.Span, pair, narrow, narrow)
@@ -92,6 +93,9 @@ function exhibit_checks()
     push!(active, NamedTupleCrossings())
     push!(active, NamedTupleFields())
     push!(active, SentinelReturns())
+    push!(active, CatchBlocks())
+    push!(active, MutableStructs())
+    push!(active, MutableGlobals())
     push!(active, DynamicNamedTuples())
     push!(active, OpenAssertions())
     push!(active, UntypedTaskResults())
@@ -186,7 +190,7 @@ function internal_sites()
                :InferenceParams, :infer_return_type, :return_types, :generating_output, :specializations,
                :method_instance, :hasgenerator, :isvarargtype, :get_world_counter,
                :ForwardToBackedgeIterator, :argextype, :widenconst, :pkgorigins, :parse_cache_header, :_crc32c,
-               :get_compileable_sig, :ignorelimited, :sptypes_from_meth_instance)
+               :get_compileable_sig, :ignorelimited, :sptypes_from_meth_instance, :get_binding_type)
     boundary = ("src/julia_internals.jl",)
     CallerAllowlist(callees, (), boundary)
 end
@@ -204,6 +208,21 @@ const OPEN_TYPE_FIELDS = (
     ("src/checks_readers.jl", :DerivedItem, :producer),
     ("src/checks_readers.jl", :DerivedItem, :readers),
     ("src/checks_readers.jl", :DerivedItem, :converters),
+)
+
+# Deliberate exception handlers and mutable state inside ArchCheck itself
+const ARCHCHECK_CATCHES = (
+    ("src/finding.jl", :previous_fingerprints),
+    ("src/julia_internals.jl", :binding_owner),
+    ("src/syntax.jl", :parse_file),
+    ("src/syntax.jl", :task_result),
+    ("src/read_types.jl", :apply_parameters),
+    ("src/checks_unused_bindings.jl", :macro_expansion),
+)
+
+const ARCHCHECK_MUTABLES = (
+    ("src/read_types.jl", :Deferred),
+    ("src/checks_clones.jl", :MixState),
 )
 
 function static_checks()
@@ -226,6 +245,9 @@ function static_checks()
     push!(active, NamedTupleCrossings())
     push!(active, NamedTupleFields())
     push!(active, SentinelReturns(allowed = (("src/workload.jl", :PriorRun),)))
+    push!(active, CatchBlocks(allowed = ARCHCHECK_CATCHES))
+    push!(active, MutableStructs(allowed = ARCHCHECK_MUTABLES))
+    push!(active, MutableGlobals())
     push!(active, DynamicNamedTuples())
     push!(active, OpenAssertions())
     push!(active, UntypedTaskResults())

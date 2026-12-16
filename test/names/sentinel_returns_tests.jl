@@ -36,6 +36,13 @@ export reexported_inf
         map(helper, xs)
     end
     private_nothing(x::Int) = x > 0 ? x : nothing
+    function private_void(x::Int)
+        x > 0 && return nothing
+        nothing
+    end
+    private_always_nan(x::Float64) = NaN
+    private_dispatch(::Nothing) = nothing
+    private_dispatch(x::Int) = x + 1
     struct ReExported end
     (::ReExported)() = nothing
     """,
@@ -82,4 +89,16 @@ end
     @test (:stale_allowance => :error) in declared_kinds
     @test_throws ArgumentError SentinelReturns(pkg.Sub, pkg.Sub)
     @test_throws ArgumentError ArchCheck.run(SentinelReturns(Base), ctx)
+end
+
+@testset "SentinelReturns include_private flags mixed and non-nothing private sentinels while keeping pure void quiet" begin
+    ctx = case_context(SENTINELS)
+    found = ArchCheck.run(SentinelReturns(; include_private = true), ctx)
+    rows = evidence_rows(found, :sentinel)
+    @test (:sentinel_return, "private_nothing", "nothing") in rows
+    @test (:sentinel_return, "private_always_nan", "NaN") in rows
+    @test (:sentinel_return, "private_dispatch", "nothing") in rows
+    symbols = Set(finding.symbol for finding in found)
+    @test !("private_void" in symbols)
+    @test !("sub_private" in symbols)
 end
