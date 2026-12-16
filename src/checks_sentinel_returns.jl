@@ -1,19 +1,28 @@
-# Sentinel returns: a published function encodes absence or failure as a literal sentinel value
+# Sentinel returns: a function encodes absence or failure as a literal sentinel value
 
-"""Configured through `gate(...; checks)` with optional module subtrees to scope the check (empty checks every module of the package). A top-level function exported or declared `public` by its module (or re-exported by a package module) is a finding when any method returns a literal sentinel (`nothing`, `Inf`, `-Inf`, `NaN`, `missing`, or their typed float variants), as a `return` value or in tail position. `allowed` lists the (repo-relative path, function name) pairs allowed to return a sentinel on purpose; a pair naming no such function is a stale allowance, an error as `CallerAllowlist`'s is"""
+"""Configured through `gate(...; checks)` with optional module subtrees to scope the check (empty checks every module of the package). A top-level function exported or declared `public` by its module (or re-exported by a package module) is a finding when any method returns a literal sentinel (`nothing`, `Inf`, `-Inf`, `NaN`, `missing`, or their typed float variants), as a `return` value or in tail position. With `include_private = true`, private top-level functions are also checked when they return a non-`nothing` sentinel or mix `nothing` with a non-sentinel return, leaving pure void helpers quiet. `allowed` lists the (repo-relative path, function name) pairs allowed to return a sentinel on purpose; a pair naming no such function is a stale allowance, an error as `CallerAllowlist`'s is"""
 struct SentinelReturns{M<:NTuple{K,Module} where K, A<:NTuple{N,Tuple{String,Symbol}} where N} <: Check
-    modules::M   # module subtrees to check; empty checks every package module
-    allowed::A   # (repo-relative path, function name) pairs allowed to return a sentinel on purpose
+    modules::M            # module subtrees to check; empty checks every package module
+    allowed::A            # (repo-relative path, function name) pairs allowed to return a sentinel on purpose
+    include_private::Bool # also flag private top-level functions with mixed or non-nothing sentinel returns
 end
 
 function SentinelReturns(@nospecialize(modules::Module...);
-                         @nospecialize(allowed = ()))
-    allunique(modules) || throw(ArgumentError("SentinelReturns names a module twice: $modules"))
+                         @nospecialize(allowed = ()),
+                         include_private::Bool = false)
+    subtrees = checked_subtrees(modules, "SentinelReturns")
     pairs = definition_pairs(allowed)
-    SentinelReturns(modules, pairs)
+    SentinelReturns(subtrees, pairs, include_private)
 end
 
 kinds(::SentinelReturns) = (:sentinel_return => :advisory, :stale_allowance => :error)
+
+struct SentinelSummary
+    line::Int                  # first method line for this function in the file
+    is_published::Bool         # whether the function is exported or declared public
+    labels::Set{String}        # literal sentinel labels returned across its methods
+    has_non_sentinel::Bool     # whether any return path yields a non-sentinel value
+end
 
 const SENTINEL_LITERALS = (:nothing, :Inf, :Inf64, :Inf32, :Inf16, :NaN, :NaN64, :NaN32, :NaN16, :missing)
 const SIGNED_SENTINELS = (:Inf, :Inf64, :Inf32, :Inf16, :NaN, :NaN64, :NaN32, :NaN16)
@@ -53,28 +62,26 @@ end
 
 # One compiled run for every module-list and allowlist length
 function run(@nospecialize(check::SentinelReturns), ctx)
-    checked = collect(Module, check.modules)
-    allowed = collect(Tuple{String,Symbol}, check.allowed)
     modules = package_modules(ctx)
-    for mod in checked
-        mod in modules || throw(ArgumentError("SentinelReturns names $mod, which is not one of the package's modules"))
-    end
+    scoped = scoped_modules(ctx, check.modules, "SentinelReturns")
+    in_scope = Set{Module}(scoped)
+    allowed = collect(Tuple{String,Symbol}, check.allowed)
     package_set = Set{Module}(modules)
-    collected = Dict{Tuple{Symbol,String,String},Tuple{Int,Set{String}}}()
+    collected = Dict{Tuple{Symbol,String,String},SentinelSummary}()
     order = Tuple{Symbol,String,String}[]
     for file in ctx.index.files
         home = loaded_module(ctx.root, file.mod)
-        isnothing(home) && continue
-        is_in_scope = isempty(checked) || any(root_mod -> encloses(root_mod, home), checked)
-        is_in_scope || continue
+        !isnothing(home) && home in in_scope || continue
         for form in top_level_forms(file.scan)
             is_method_form(form) || continue
             signature = first(child_nodes(form))
             plain = sig_name(signature)
             isnothing(plain) && (plain = callable_receiver(signature))
             owner = nothing
+            is_pub = false
             if !isnothing(plain)
-                is_published_name(ctx.root, modules, file.mod, plain) && (owner = string(plain))
+                is_pub = is_published_name(ctx.root, modules, file.mod, plain)
+                (is_pub || check.include_private) && (owner = string(plain))
             else
                 parts = call_parts(signature)
                 if !isnothing(parts) && JS.kind(parts.head) == K"."
@@ -84,34 +91,46 @@ function run(@nospecialize(check::SentinelReturns), ctx)
                         target_name = last(path)
                         if target_mod isa Module && target_mod in package_set && Base.ispublic(target_mod, target_name)
                             owner = owner_name(form, "")
+                            is_pub = true
                         end
                     end
                 end
             end
             isnothing(owner) && continue
             found_labels = Set{String}()
+            has_non_sentinel = false
             for value in returned_values(form)
                 label = sentinel_label(file.scan, value)
-                isnothing(label) || push!(found_labels, label)
+                if isnothing(label)
+                    has_non_sentinel = true
+                else
+                    push!(found_labels, label)
+                end
             end
-            isempty(found_labels) && continue
             key = (file.mod, file.path, owner)
             if haskey(collected, key)
-                union!(collected[key][2], found_labels)
+                prior = collected[key]
+                union!(prior.labels, found_labels)
+                merged_non = prior.has_non_sentinel || has_non_sentinel
+                collected[key] = SentinelSummary(prior.line, prior.is_published || is_pub, prior.labels, merged_non)
             else
-                collected[key] = (source_line(form), found_labels)
+                collected[key] = SentinelSummary(source_line(form), is_pub, found_labels, has_non_sentinel)
                 push!(order, key)
             end
         end
     end
     findings = Finding[]
-    detail = "published function returns a literal sentinel"
     for key in order
+        summary = collected[key]
+        isempty(summary.labels) && continue
+        is_flagged = summary.is_published || summary.has_non_sentinel || any(label -> label != "nothing", summary.labels)
+        is_flagged || continue
         mod, path, owner = key
-        line, labels = collected[key]
-        sorted_labels = sort!(collect(labels))
+        sorted_labels = sort!(collect(summary.labels))
         evidence = Pair{Symbol,String}[:sentinel => join(sorted_labels, ",")]
-        finding = Finding(mod, :sentinel_return, path, owner, line, detail, evidence)
+        detail = summary.is_published ? "published function returns a literal sentinel" :
+                                        "private function returns a literal sentinel"
+        finding = Finding(mod, :sentinel_return, path, owner, summary.line, detail, evidence)
         push!(findings, finding)
     end
     stale_text(name) = string(name) * " is allowed to return a sentinel and returns none"
