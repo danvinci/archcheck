@@ -33,5 +33,6 @@ const CHECKS = (
     LiteralTableClones(),
     ConstantKeyNamedTuples(),
     CartesianBreaks(),
+    SplitRecords(),
 )
 

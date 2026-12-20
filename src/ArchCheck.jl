@@ -74,6 +74,7 @@ include("checks_cartesian_breaks.jl")
 include("checks_catch_blocks.jl")
 include("checks_mutable_structs.jl")
 include("checks_mutable_globals.jl")
+include("checks_split_records.jl")
 include("catalog.jl")
 include("gate.jl")
 
@@ -93,7 +94,7 @@ export UntypedValues, GeneratorTuples, GeneratorReturns, NamedTupleCrossings, Op
 export NamedTupleFields, SentinelReturns, ConstantKeyNamedTuples, DynamicNamedTuples
 export WrittenAny, StringPayloads
 export OwnTypeMethods, ImportAllowlist, TakerAllowlist, HolderAllowlist
-export UndefinedGlobals, PairwiseConcat, LiteralTableClones, CartesianBreaks
+export UndefinedGlobals, PairwiseConcat, LiteralTableClones, CartesianBreaks, SplitRecords
 export CatchBlocks, MutableStructs, MutableGlobals
 export Derived, PriorRun
 export SourceIndex, FileNode, FileScan, MethodSite, CallSite, MethodGraph

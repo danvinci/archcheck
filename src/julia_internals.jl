@@ -221,6 +221,12 @@ function lowered_methods(method::Method)
     lowered
 end
 
+# The basic block holding each statement of lowered code, cut by `Core.Compiler` wherever control can enter or leave
+function statement_blocks(code::Vector{Any})
+    graph = Core.Compiler.compute_basic_blocks(code)
+    [Core.Compiler.block_for_inst(graph, position) for position in eachindex(code)]
+end
+
 # A keyword body is the function lowering names `#name#kw_body#N`. Julia 1.14 records no flag for it. `bodyfunction`
 # points from the written method to that function, so the body is known by this name.
 const KEYWORD_BODY = r"^#[^#]+#kw_body#[0-9]+$"
