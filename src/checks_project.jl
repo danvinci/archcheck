@@ -7,8 +7,8 @@ struct CallerAllowlist{C<:NTuple{N,Symbol} where N, A<:NTuple{M,Tuple{String,Sym
     exempt_dirs::E   # path prefixes skipped entirely
 end
 
-# The (repo-relative path, definition name) pairs a check is configured with, as it stores them
-function definition_pairs(written)
+# The (path, definition name) pairs a check stores, compiled once for every allowlist length
+function definition_pairs(@nospecialize(written))
     ntuple(length(written)) do position
         pair = written[position]
         (String(pair[1]), Symbol(pair[2]))

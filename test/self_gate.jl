@@ -223,6 +223,9 @@ const ARCHCHECK_CATCHES = (
 const ARCHCHECK_MUTABLES = (
     ("src/read_types.jl", :Deferred),
     ("src/checks_clones.jl", :MixState),
+    ("src/layout.jl", :IncludeRecord),
+    ("src/graph.jl", :IndexBuild),
+    ("src/graph.jl", :LoadUnit),
 )
 
 function static_checks()

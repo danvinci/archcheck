@@ -1,7 +1,8 @@
-# A concrete mutable struct is a finding reporting its non-const field count
+# A concrete struct declared mutable or holding a reference cell is a finding with its non-const count and cell fields
 
 const MUTABLE_TYPES = load_package("MutableTypes", """
 include("types.jl")
+include("cells.jl")
 include("Sub.jl")
 """, [
     "types.jl" => """
@@ -21,6 +22,28 @@ include("Sub.jl")
     end
     const AliasMutable = FullMutable
     """,
+    "cells.jl" => """
+    struct DirectCell
+        id::Int
+        built::Base.RefValue{Float64}
+    end
+    struct HeldCells
+        slots::Vector{Base.RefValue{Int}}
+        maybe::Union{Nothing,Base.RefValue{Int}}
+    end
+    struct AtomicCount
+        count::Threads.Atomic{Int}
+        boxed::Core.Box
+    end
+    struct PointerRecord
+        handle::Ptr{Cvoid}
+        target::Ref{Int}
+    end
+    mutable struct MutableCell
+        value::Int
+        const cell::Base.RefValue{Int}
+    end
+    """,
     "Sub.jl" => """
     module Sub
     mutable struct SubMutable
@@ -30,19 +53,33 @@ include("Sub.jl")
     """,
 ])
 
-@testset "MutableStructs flags concrete mutable structs with their mutable field counts" begin
+@testset "MutableStructs flags each struct declared mutable or holding a reference cell once, with its mutable field count" begin
     ctx = case_context(MUTABLE_TYPES)
     found = ArchCheck.run(MutableStructs(), ctx)
     rows = evidence_rows(found, :mutable_fields)
     @test rows == [
+        (:mutable_struct, "AtomicCount", "0"),
+        (:mutable_struct, "DirectCell", "0"),
         (:mutable_struct, "FrozenMutable", "0"),
         (:mutable_struct, "FullMutable", "2"),
+        (:mutable_struct, "HeldCells", "0"),
+        (:mutable_struct, "MutableCell", "1"),
         (:mutable_struct, "PartialMutable", "1"),
         (:mutable_struct, "SubMutable", "1"),
     ]
     declared = ArchCheck.kinds(MutableStructs())
     @test (:mutable_struct => :advisory) in declared
     @test (:stale_allowance => :error) in declared
+end
+
+@testset "MutableStructs names the fields whose declared type holds a reference cell" begin
+    ctx = case_context(MUTABLE_TYPES)
+    found = ArchCheck.run(MutableStructs(), ctx)
+    by_struct = Dict(finding.symbol => finding for finding in found)
+    @test ev(by_struct["DirectCell"], :cell_fields) == "built"
+    @test ev(by_struct["HeldCells"], :cell_fields) == "slots maybe"
+    @test ev(by_struct["AtomicCount"], :cell_fields) == "count boxed"
+    @test ev(by_struct["MutableCell"], :cell_fields) == "cell"
 end
 
 @testset "MutableStructs supports module scoping, allowances and stale_allowance reporting" begin
@@ -55,6 +92,16 @@ end
     allowed = ((sub_path, :SubMutable), (types_path, :PlainValue))
     scoped = ArchCheck.run(MutableStructs(pkg.Sub; allowed), ctx)
     @test [(finding.kind, finding.symbol) for finding in scoped] == [(:stale_allowance, "PlainValue")]
+    cells_path = joinpath("src", "cells.jl")
+    allowed_cells = ((cells_path, :DirectCell), (cells_path, :PointerRecord))
+    judged = ArchCheck.run(MutableStructs(; allowed = allowed_cells), ctx)
+    rows = [(finding.kind, finding.symbol) for finding in judged if finding.file == cells_path]
+    @test sort!(rows) == [
+        (:mutable_struct, "AtomicCount"),
+        (:mutable_struct, "HeldCells"),
+        (:mutable_struct, "MutableCell"),
+        (:stale_allowance, "PointerRecord"),
+    ]
     @test_throws ArgumentError MutableStructs(pkg.Sub, pkg.Sub)
     @test_throws ArgumentError ArchCheck.run(MutableStructs(Base), ctx)
 end
