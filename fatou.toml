@@ -5,4 +5,8 @@ exclude = ["test/fixtures/"]
 [lint]
 # Fatou reads `f(@nospecialize(x::A))` and `f(@nospecialize(x::B))` as one signature. A real duplicate method
 # already fails ArchCheck's image build, which refuses a method overwrite.
-ignore = ["duplicate-method"]
+ignore = [
+    "duplicate-method",
+    "undefined-name",     # misses the argument `@nospecialize` wraps
+    "non-public-access",  # `ReachesInternal` owns reads of internal names
+]
