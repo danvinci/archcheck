@@ -1,4 +1,4 @@
-# A non-const module binding is a finding reporting its declared binding type
+# A non-const module binding, or a constant whose value holds a reference cell, is a finding reporting its type
 
 const GLOBAL_BINDINGS = load_package("GlobalBindings", """
 include("state.jl")
@@ -20,11 +20,26 @@ include("Sub.jl")
     """,
 ])
 
-@testset "MutableGlobals flags non-const module bindings with their declared types and exact lines" begin
+const CELL_CONSTANTS = load_package("CellConstants", """
+include("constants.jl")
+""", [
+    "constants.jl" => """
+    const COUNTER = Threads.Atomic{Int}(0)
+    const SCOPED = Base.ScopedValues.ScopedValue((built = Ref(0), count = Ref(1)))
+    const ADDRESS = C_NULL
+    const TABLE = Dict{Symbol,Int}()
+    const LIST = Int[]
+    const CellType = Base.RefValue{Int}
+    bump() = Threads.atomic_add!(COUNTER, 1)
+    """,
+])
+
+@testset "MutableGlobals flags non-const bindings and cell constants with their types and exact lines" begin
     ctx = case_context(GLOBAL_BINDINGS)
     found = ArchCheck.run(MutableGlobals(), ctx)
     rows = evidence_rows(found, :type)
     @test rows == [
+        (:mutable_global, "HELD", "Base.RefValue{Int64}"),
         (:mutable_global, "first_pair", "Any"),
         (:mutable_global, "second_pair", "Any"),
         (:mutable_global, "sub_flag", "Any"),
@@ -33,6 +48,7 @@ include("Sub.jl")
     ]
     by_name = Dict(finding.symbol => (finding.file, finding.line) for finding in found)
     state_path = joinpath("src", "state.jl")
+    @test by_name["HELD"] == (state_path, 2)
     @test by_name["untyped_state"] == (state_path, 3)
     @test by_name["typed_state"] == (state_path, 4)
     @test by_name["first_pair"] == (state_path, 5)
@@ -41,6 +57,17 @@ include("Sub.jl")
     declared = ArchCheck.kinds(MutableGlobals())
     @test (:mutable_global => :advisory) in declared
     @test (:stale_allowance => :error) in declared
+end
+
+@testset "MutableGlobals flags a constant holding a reference cell at any parameter depth, naming the cells" begin
+    ctx = case_context(CELL_CONSTANTS)
+    found = ArchCheck.run(MutableGlobals(), ctx)
+    @test evidence_rows(found, :holds) == [
+        (:mutable_global, "COUNTER", "Base.Threads.Atomic"),
+        (:mutable_global, "SCOPED", "Base.RefValue"),
+    ]
+    sites = Dict(finding.symbol => (finding.file, finding.line) for finding in found)
+    @test sites["SCOPED"] == (joinpath("src", "constants.jl"), 2)
 end
 
 @testset "MutableGlobals supports module scoping, allowances and stale_allowance reporting" begin
@@ -53,6 +80,12 @@ end
     allowed = ((sub_path, :sub_flag), (state_path, :FIXED))
     scoped = ArchCheck.run(MutableGlobals(pkg.Sub; allowed), ctx)
     @test [(finding.kind, finding.symbol) for finding in scoped] == [(:stale_allowance, "FIXED")]
+    constants_ctx = case_context(CELL_CONSTANTS)
+    constants_path = joinpath("src", "constants.jl")
+    allowed_constants = ((constants_path, :COUNTER), (constants_path, :TABLE))
+    judged = ArchCheck.run(MutableGlobals(; allowed = allowed_constants), constants_ctx)
+    rows = sort!([(finding.kind, finding.symbol) for finding in judged])
+    @test rows == [(:mutable_global, "SCOPED"), (:stale_allowance, "TABLE")]
     @test_throws ArgumentError MutableGlobals(pkg.Sub, pkg.Sub)
     @test_throws ArgumentError ArchCheck.run(MutableGlobals(Base), ctx)
 end

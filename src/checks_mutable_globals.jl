@@ -1,9 +1,9 @@
-# Mutable globals: a non-const module binding holds mutable global state and defaults to Any unless typed
+# Mutable globals: a module binding whose value changes, a non-const binding or a constant holding a reference cell
 
-"""Configured through `gate(...; checks)` with optional module subtrees to scope the check (empty checks every module of the package). A defined module-level binding owned by the package that is not `const` is a finding, reporting its declared binding type (`type`). `allowed` lists the (repo-relative path, binding name) pairs allowed to be non-`const` on purpose; a pair naming no such binding is a stale allowance, an error as `CallerAllowlist`'s is"""
+"""Configured through `gate(...; checks)` with optional module subtrees to scope the check (empty checks every module of the package). A defined module-level binding owned by the package is a finding when it is not `const`, reporting its declared binding type (`type`), or when it is `const` and its value's type holds a reference cell (`Base.RefValue`, `Threads.Atomic` or `Core.Box`) as `MutableStructs` reads a field: the type, a union member or a type parameter at any depth. Such a constant reports its value's type (`type`) and the cell types it holds (`holds`). `allowed` lists the (repo-relative path, binding name) pairs allowed to change on purpose; a pair naming no such binding is a stale allowance, an error as `CallerAllowlist`'s is"""
 struct MutableGlobals{M<:NTuple{K,Module} where K, A<:NTuple{N,Tuple{String,Symbol}} where N} <: Check
     modules::M   # module subtrees to check; empty checks every package module
-    allowed::A   # (repo-relative path, binding name) pairs allowed to be non-const on purpose
+    allowed::A   # (repo-relative path, binding name) pairs allowed to change on purpose
 end
 
 function MutableGlobals(@nospecialize(modules::Module...);
@@ -78,11 +78,30 @@ function note_global_sites!(sites::Dict{Tuple{Symbol,Symbol},Tuple{String,Int}},
     sites
 end
 
+# A constant whose value's type holds a reference cell, cited at its `const` line
+function push_cell_constant!(findings, index::SourceIndex, mod::Module, owner::Symbol, name::Symbol)
+    value = getglobal(mod, name)
+    stored = typeof(value)
+    cells = filter(cell -> holds_type(stored, cell), REFERENCE_CELLS)
+    isempty(cells) && return findings
+    site = const_site(index, owner, name)
+    if isempty(first(site))
+        site = module_site(mod, index.repo)
+    end
+    file, line = site
+    held_text = join(map(type_text, cells), " ")
+    evidence = Pair{Symbol,String}[:type => type_text(stored), :holds => held_text]
+    detail = "constant holds a reference cell"
+    finding = Finding(owner, :mutable_global, file, string(name), line, detail, evidence)
+    push!(findings, finding)
+end
+
 # One compiled run for every module-list and allowlist length
 function run(@nospecialize(check::MutableGlobals), ctx)
     in_scope = scoped_modules(ctx, check.modules, "MutableGlobals")
     allowed = collect(Tuple{String,Symbol}, check.allowed)
     found = MutableGlobalEntry[]
+    findings = Finding[]
     for mod in in_scope
         owner = module_key(mod)
         for name in names(mod; all = true, imported = false)
@@ -90,12 +109,14 @@ function run(@nospecialize(check::MutableGlobals), ctx)
             name === nameof(mod) && continue
             isdefined(mod, name) || continue
             binding_owner(mod, name) === mod || continue
-            isconst(mod, name) && continue
+            if isconst(mod, name)
+                push_cell_constant!(findings, ctx.index, mod, owner, name)
+                continue
+            end
             declared = type_text(mod, name)
             push!(found, MutableGlobalEntry(mod, owner, name, declared))
         end
     end
-    findings = Finding[]
     if !isempty(found)
         sites = Dict{Tuple{Symbol,Symbol},Tuple{String,Int}}()
         for file in ctx.index.files
