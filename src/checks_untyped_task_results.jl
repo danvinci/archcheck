@@ -1,6 +1,6 @@
-# Untyped task results: a task's value read with no element type dispatches at run time
+# Untyped task results: a fetched value read with no declared type
 
-"""Configured through `gate(...; checks)`. A read of a task's result with no element type: a call `fetch(x)`, `fetch.(xs)`, `map(fetch, xs)` or `asyncmap(...)` whose value the code reads, where `fetch`, `map` and `asyncmap` resolve to Base's functions in the module the code sits in. `fetch` returns Any and `asyncmap` an abstract Vector, so everything built from the value dispatches at run time. The call as the operand of a type assertion (`fetch(t)::T`) or as the element of a typed comprehension (`T[fetch(t) for t in tasks]`) names its type and is no finding, and a discarded `fetch` is `UnreadWaits`' finding"""
+"""Configured through `gate(...; checks)`. A fetched value read with no declared type: a call `fetch(x)`, `fetch.(xs)`, `map(fetch, xs)` or `asyncmap(...)` whose value the code reads, where `fetch`, `map` and `asyncmap` resolve to Base's functions in the module the code sits in. The check asks for a declared type whether or not Julia infers one: it does for a typed channel's item and a task it follows from its spawn, but out of a `Vector{Task}`, or any other place typed plain `Task`, the result is Any, and what it builds dispatches at run time. The call as the operand of a type assertion (`fetch(t)::T`) or as the element of a typed comprehension (`T[fetch(t) for t in tasks]`) names its type and is no finding, and a discarded `fetch` is `UnreadWaits`' finding"""
 struct UntypedTaskResults <: Check end
 
 kinds(::UntypedTaskResults) = (:untyped_task_result => :advisory,)
@@ -74,6 +74,6 @@ function check_untyped_calls(index::SourceIndex, root::Module, predicate::F, kin
 end
 
 function check_untyped_task_results(index::SourceIndex, root::Module)
-    detail = "reads a task's result with no element type, so the value stays abstract"
+    detail = "reads a fetched value with no declared type"
     check_untyped_calls(index, root, reads_task_result, :untyped_task_result, detail)
 end

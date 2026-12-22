@@ -1,4 +1,4 @@
-# A task's result read with no element type is a finding: Base's `fetch`, `fetch.`, `map(fetch, ...)` and `asyncmap`
+# A task's result read with no declared type is a finding: Base's `fetch`, `fetch.`, `map(fetch, ...)` and `asyncmap`
 # whose value the code reads. An assertion on the call, a typed comprehension around it, a discarded `fetch` and a
 # `fetch` that resolves to a local or to the package's own function are none
 
@@ -36,7 +36,7 @@ include("results.jl")
     """,
 ])
 
-@testset "a task's result read with no element type is a finding, a typed read none" begin
+@testset "a task's result read with no declared type is a finding, a typed read none" begin
     ctx = case_context(TASK_RESULTS)
     found = ArchCheck.run(UntypedTaskResults(), ctx)
     rows = evidence_rows(found, :call)
