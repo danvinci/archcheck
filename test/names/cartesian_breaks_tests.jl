@@ -1,4 +1,4 @@
-# A break directly inside a multi-iterator for loop exits every iterator and is a finding
+# A break that leaves a multi-iterator for loop exits every iterator and is a finding
 
 const CARTESIAN_LOOPS = load_package("CartesianLoops", """
 include("loops.jl")
@@ -62,16 +62,67 @@ include("loops.jl")
         total
     end
     quoted_loop() = :(for a in 1:2, b in 1:2; break; end)
+    using Base: @label as @section
+    function leaves_unnamed_block(n::Int)
+        for a in 1:n, b in 1:n
+            @section begin
+                a == b && break
+            end
+        end
+    end
+    function leaves_qualified_block(n::Int)
+        for a in 1:n, b in 1:n
+            @Base.label begin
+                a == b && break
+            end
+        end
+    end
+    function leaves_named_block(n::Int)
+        for a in 1:n, b in 1:n
+            @label var"this pair" begin
+                for c in 1:n
+                    a == c && break var"this pair"
+                end
+            end
+        end
+    end
+    function leaves_inner_header(n::Int)
+        for a in 1:n, b in 1:n
+            for c in (a == b && break; 1:n)
+            end
+        end
+    end
+    function breaks_to_outer_loop(n::Int)
+        @label rows for a in 1:n
+            for b in 1:n, c in 1:n
+                b == c && break rows
+            end
+        end
+    end
+    function breaks_past_inner_block(n::Int)
+        @label search begin
+            for a in 1:n, b in 1:n
+                @label begin
+                    a == b && break search
+                end
+            end
+        end
+    end
     """,
-])
+], """
+[compat]
+julia = "1.14"
+""")
 
-@testset "CartesianBreaks flags direct breaks in multi-iterator for loops and stays quiet on nested loops and continue" begin
+@testset "CartesianBreaks flags a break that leaves a multi-iterator for loop, by name or not, and no other" begin
     ctx = case_context(CARTESIAN_LOOPS)
     found = ArchCheck.run(CartesianBreaks(), ctx)
     rows = evidence_rows(found, :iterators)
     @test rows == [
         (:cartesian_break, "breaks_nested_cartesian", "2"),
+        (:cartesian_break, "breaks_past_inner_block", "2"),
         (:cartesian_break, "breaks_three", "3"),
+        (:cartesian_break, "breaks_to_outer_loop", "2"),
         (:cartesian_break, "breaks_two", "2"),
     ]
     nested_hit = only(finding for finding in found if finding.symbol == "breaks_nested_cartesian")

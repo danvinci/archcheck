@@ -100,8 +100,15 @@ function renamed_parts(node)
     (; dots, path, bound)
 end
 
-# The identifiers of a pure dotted name, `A.B.c` -> [:A, :B, :c]; nothing when any part is an expression.
+# The identifiers of a pure dotted name, `A.@b` and `@A.b` -> [:A, Symbol("@b")]; nothing when any part is an expression
 function dotted_names(node)::Union{Nothing,Vector{Symbol}}
+    if JS.kind(node) == K"macro_name"
+        written = only(child_nodes(node))
+        path = dotted_names(written)
+        isnothing(path) && return nothing
+        path[end] = Symbol("@", path[end])
+        return path
+    end
     named = node_symbol(node)
     if !isnothing(named)
         names = Symbol[named]
@@ -111,7 +118,7 @@ function dotted_names(node)::Union{Nothing,Vector{Symbol}}
     children = child_nodes(node)
     child_count(children) != 2 && return nothing
     head = dotted_names(children[1])
-    member = node_symbol(children[2])
+    member = named_symbol(children[2])
     isnothing(head) && return nothing
     isnothing(member) && return nothing
     push!(head, member)
