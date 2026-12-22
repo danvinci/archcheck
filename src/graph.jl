@@ -136,30 +136,34 @@ end
 
 # Every file the index build parses, parsed across threads before the build asks for any: src/'s tracked files,
 # `ext/`, and the entry dirs, keyed as the build keys them. One thread leaves each parse to the build's first request.
-function parse_package!(parses::Parses, src_root::String, entry_dirs)
+function parse_package!(parses::Parses, src_root::String, entry_dirs, package::Module)
     Threads.nthreads() == 1 && return parses
     tracked = tracked_files(src_root)
-    wanted = String[]
+    loaded_edition = module_edition(package)
+    wanted = EditionedFile[]
     for path in julia_files(src_root)
         isnothing(tracked) || path in tracked || continue
-        push!(wanted, path)
+        push!(wanted, path => loaded_edition)
     end
     extension_dir = joinpath(parses.repo, EXTENSION_DIR)
-    append!(wanted, julia_files(extension_dir))
+    for path in julia_files(extension_dir)
+        push!(wanted, path => loaded_edition)
+    end
     for dir in entry_dirs
         isdir(dir) || continue
         for (folder, _, names) in walkdir(dir), name in names
             endswith(name, ".jl") || continue
             path = joinpath(folder, name)
             joined = isabspath(path) ? path : joinpath(parses.repo, path)
-            push!(wanted, normpath(joined))
+            absolute = normpath(joined)
+            push!(wanted, absolute => script_edition(absolute))
         end
     end
     unique!(wanted)
-    filter!(isfile, wanted)
+    filter!(file -> isfile(first(file)), wanted)
     trees = ordered_results(fresh_parse, Union{Nothing,JS.SyntaxNode}, wanted, parses.repo)
-    for (path, tree) in zip(wanted, trees)
-        record_parse!(parses, path, tree)
+    for (file, tree) in zip(wanted, trees)
+        record_parse!(parses, file, tree)
     end
     parses
 end
@@ -228,11 +232,17 @@ function include_record(build::IndexBuild, loaded::Module, top::Symbol)
     IncludeRecord(includes, Ref(0))
 end
 
+# A file of src/ or `ext/`, parsed under the edition Julia loaded the package with, which its extensions share
+function package_tree(build::IndexBuild, path::String)
+    edition = module_edition(build.package)
+    parsed_tree(build.parses, path, edition)
+end
+
 # A load's entry opens its module: the entry's module body is its code at position 0, and what that code loads takes
-# the positions after.
+# the positions after
 function open_module!(build::IndexBuild, key::Symbol, rank::Vector{Int}, entry::String, record::LoadRecord)
     push!(build.visited, entry)
-    tree = parsed_tree(build.parses, entry)
+    tree = package_tree(build, entry)
     if isnothing(tree)
         rel = relpath(entry, build.repo)
         push!(build.unparsed, (key, rel))
@@ -367,7 +377,7 @@ function place_file!(build::IndexBuild, unit::LoadUnit, target)
     push!(build.placed, key)
     push!(build.visited, target)
     position = next_position!(unit)
-    tree = parsed_tree(build.parses, target)
+    tree = package_tree(build, target)
     if isnothing(tree)
         rel = relpath(target, build.repo)
         push!(build.unparsed, (unit.owner, rel))
@@ -411,7 +421,7 @@ function place_unmatched!(build::IndexBuild, record::IncludeRecord)
         key in build.placed && continue
         push!(build.placed, key)
         push!(build.visited, upcoming.path)
-        tree = parsed_tree(build.parses, upcoming.path)
+        tree = package_tree(build, upcoming.path)
         if isnothing(tree)
             rel = relpath(upcoming.path, build.repo)
             push!(build.unparsed, (upcoming.key, rel))
@@ -596,7 +606,7 @@ function read_unloaded_sources!(build::IndexBuild, modules::ReachModules, named)
     for path in unloaded_sources(build)
         push!(build.visited, path)
         rel = relpath(path, build.repo)
-        tree = parsed_tree(build.parses, path)
+        tree = package_tree(build, path)
         if isnothing(tree)
             push!(build.unparsed, (build.root, rel))
             continue
@@ -615,7 +625,10 @@ end
 function read_entry_file!(build::IndexBuild, modules::ReachModules, path, is_test, scripted)
     joined = isabspath(path) ? path : joinpath(build.repo, path)
     absolute = normpath(joined)
-    tree = parsed_tree(build.parses, absolute)
+    # A file the load included is the package's own, wherever it sits
+    is_source = absolute in build.visited
+    edition = is_source ? module_edition(build.package) : script_edition(absolute)
+    tree = parsed_tree(build.parses, absolute, edition)
     if isnothing(tree)
         rel = relpath(absolute, build.repo)
         is_test || push!(build.unparsed, (:Entry, rel))
@@ -627,7 +640,7 @@ function read_entry_file!(build::IndexBuild, modules::ReachModules, path, is_tes
             add_external!(build, code)
         end
     end
-    absolute in build.visited && return
+    is_source && return
     absolute in scripted && return
     push!(scripted, absolute)
     append!(build.scripts, codes)
@@ -699,7 +712,7 @@ function read_unloaded_extensions!(build::IndexBuild, modules::ReachModules)
         path in build.visited && continue
         owner = extension_of(path, directory)
         rel = relpath(path, build.repo)
-        tree = parsed_tree(build.parses, path)
+        tree = package_tree(build, path)
         if isnothing(tree)
             push!(build.unparsed, (owner, rel))
             continue

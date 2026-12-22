@@ -44,7 +44,7 @@ end
 function Context(pkg::Module; src = joinpath(pkgdir(pkg), "src"), entry_dirs = String[],
                  @nospecialize(entries = ()), @nospecialize(derived = ()))
     parses = package_parses(src)
-    parse_package!(parses, source_root(src), entry_dirs)
+    parse_package!(parses, source_root(src), entry_dirs, pkg)
     extensions = loaded_extensions(pkg, parses.repo)
     index = build_source_index(parses, src; entry_dirs, package = pkg, extensions)
     ordered = sort(collect(keys(index.rank)), by = m -> index.rank[m])

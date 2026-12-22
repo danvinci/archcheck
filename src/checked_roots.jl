@@ -24,7 +24,8 @@ end
 function outside_roots(scripted, parses::Parses, path::String)
     held = get(scripted, path, nothing)
     isnothing(held) || return held
-    tree = parsed_tree(parses, path)
+    edition = script_edition(path)
+    tree = parsed_tree(parses, path, edition)
     isnothing(tree) && return JS.SyntaxNode[]
     code_roots(tree)
 end

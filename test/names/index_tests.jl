@@ -136,6 +136,44 @@ include("body.jl")
 const BROKEN_ENTRY_DIR = mktempdir()
 write(joinpath(BROKEN_ENTRY_DIR, "run.jl"), "shipped(\n")
 
+const OLD_SYNTAX = load_package("OldSyntaxEdition", """
+function doubled(typegroup)
+    typegroup * 2
+end
+""", [
+    "../ext/OldSyntaxEditionAbsentExt.jl" => "module OldSyntaxEditionAbsentExt\nusing OldSyntaxEdition\nkeep(typegroup) = typegroup\nend\n",
+    "../scripts/run.jl" => "doubled(typegroup) = typegroup\n",
+], """
+[compat]
+julia = "1.10"
+
+[weakdeps]
+Absent = "4d5c8b1e-0f3a-4e6b-9c2d-7a1b3c5d7e9e"
+
+[extensions]
+OldSyntaxEditionAbsentExt = "Absent"
+""")
+# Julia loads a package that declares no edition under its oldest, and runs a script beside it under its latest
+const UNDECLARED_EDITION = load_package("UndeclaredEdition", """
+function doubled(typegroup)
+    typegroup * 2
+end
+""", [
+    "../scripts/run.jl" => "@label search begin\n    break search []\nend\n",
+    "../bench/run.jl" => "@label search begin\n    break search []\nend\n",
+    "../bench/Project.toml" => "[compat\n",
+])
+# A file the package includes from an entry dir whose own project declares an older edition
+const SHARED_EDITION = load_package("SharedEdition", """
+include("../scripts/shared.jl")
+""", [
+    "../scripts/shared.jl" => "found() = @label search begin\n    break search 1\nend\n",
+    "../scripts/Project.toml" => "[compat]\njulia = \"1.10\"\n",
+], """
+[compat]
+julia = "1.14"
+""")
+
 const UNTRACKED_LOOSE = load_package("UntrackedLoose", """
 include("known.jl")
 """, [
@@ -384,4 +422,16 @@ end
     @test endswith(back.file, "one.jl")
     @test endswith(back.symbol, "two.jl")
     @test ev(back, :include_order) == "4->5"
+end
+
+@testset "a package and its extensions parse under the edition Julia loads them with, a script under the one it runs with" begin
+    for case in (OLD_SYNTAX, UNDECLARED_EDITION, SHARED_EDITION)
+        scripts = joinpath(case.root, "scripts")
+        @test isempty(corpus_of(case; entry_dirs = [scripts]))
+    end
+    ctx = case_context(UNDECLARED_EDITION)
+    # The project beside bench/ does not parse
+    found = ArchCheck.run(UntypedValues(dirs = ["bench", "scripts"]), ctx)
+    files = [finding.file for finding in found]
+    @test files == [joinpath("bench", "run.jl"), joinpath("scripts", "run.jl")]
 end

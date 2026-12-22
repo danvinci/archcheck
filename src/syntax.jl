@@ -106,25 +106,28 @@ function empty_scan()
              bindings, resolved)
 end
 
-# `nothing` on failure, so a caller accounts for it.
-function parse_file(src::AbstractString, filename)
+# `nothing` on failure, so a caller accounts for it
+function parse_file(src::AbstractString, filename, version::VersionNumber)
     try
-        JS.parseall(JS.SyntaxNode, src; filename = filename)
+        JS.parseall(JS.SyntaxNode, src; filename, version)
     catch
         nothing
     end
 end
 
-# Every file's one parse: the layout, the index and the entry dirs all read through here.
+# A file's normalized absolute path => the syntax edition Julia reads it under
+const EditionedFile = Pair{String,VersionNumber}
+
+# Every file's one parse under an edition: the layout, the index and the entry dirs all read through here
 struct Parses
-    repo::String                       # root a parse names its file by
-    trees::Dict{String,JS.SyntaxNode}  # normalized absolute path -> its parse
-    failed::Set{String}                # normalized absolute paths whose parse failed
+    repo::String                              # root a parse names its file by
+    trees::Dict{EditionedFile,JS.SyntaxNode}  # file -> its parse
+    failed::Set{EditionedFile}                # files whose parse failed
 end
 
-Parses(repo::AbstractString) = Parses(repo, Dict{String,JS.SyntaxNode}(), Set{String}())
+Parses(repo::AbstractString) = Parses(repo, Dict{EditionedFile,JS.SyntaxNode}(), Set{EditionedFile}())
 
-function record_parse!(parses::Parses, key::String, tree::Union{Nothing,JS.SyntaxNode})
+function record_parse!(parses::Parses, key::EditionedFile, tree::Union{Nothing,JS.SyntaxNode})
     if isnothing(tree)
         push!(parses.failed, key)
     else
@@ -133,20 +136,24 @@ function record_parse!(parses::Parses, key::String, tree::Union{Nothing,JS.Synta
     parses
 end
 
-# A file's parse, read and parsed on first request; nothing when it does not parse.
-function parsed_tree(parses::Parses, path::AbstractString)
-    key = normpath(path)
+# A file's parse, read and parsed on first request; nothing when it does not parse
+function parsed_tree(parses::Parses, path::AbstractString, edition::VersionNumber)
+    absolute = normpath(path)
+    key = absolute => edition
     haskey(parses.trees, key) && return parses.trees[key]
     key in parses.failed && return nothing
-    rel = relpath(key, parses.repo)
-    source = read(key, String)
-    tree = parse_file(source, rel)
+    rel = relpath(absolute, parses.repo)
+    source = read(absolute, String)
+    tree = parse_file(source, rel, edition)
     record_parse!(parses, key, tree)
     tree
 end
 
-# One file's parse on a task of its own, through a cache of its own, which the shared cache takes in after.
-fresh_parse(path::String, repo::String) = parsed_tree(Parses(repo), path)
+# One file's parse on a task of its own, through a cache of its own, which the shared cache takes in after
+function fresh_parse(file::EditionedFile, repo::String)
+    path, edition = file
+    parsed_tree(Parses(repo), path, edition)
+end
 
 # A task's value of type T; a task that threw throws its own exception here, as the same call on the caller's task would
 function task_result(task::Task, ::Type{T}) where {T}

@@ -327,6 +327,29 @@ function recorded_docs(home::Module, name::Symbol)
     found
 end
 
+# The syntax edition Julia loaded a module under, from `Core.get_edition`
+function module_edition(mod::Module)
+    major, minor = Core.get_edition(mod)
+    VersionNumber(major, minor)
+end
+
+# The syntax edition a script runs under with its nearest project active: what that declares, else the latest (client.jl)
+function script_edition(path::AbstractString)
+    project = Base.current_project(dirname(path))
+    declared = nothing
+    if !isnothing(project)
+        try
+            parsed = Base.parsed_toml(project)
+            declared = Base.project_get_edition(parsed)
+        catch
+            # Julia too falls back to the latest on a project it cannot read
+            declared = nothing
+        end
+    end
+    major, minor = something(declared, Base.LATEST_EDITION)
+    VersionNumber(major, minor)
+end
+
 # The uuid a package's root module was loaded under, from `Base.PkgId`; nothing for the language's own modules.
 function package_uuid(package::Module)
     id = Base.PkgId(package)
