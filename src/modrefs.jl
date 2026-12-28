@@ -137,18 +137,22 @@ end
 # The modules an entry script binds by name. A script runs where the package is loaded, so it knows the package by
 # its name; every other name comes from its own using, import and `const` lines, bound as the walk meets them.
 struct ScriptNames
-    bound::Dict{Symbol,Module}   # name -> the loaded module it binds
-    used::Vector{Module}         # modules a `using` line brings in whole, whose exported modules the script sees
-    home::Union{Nothing,Module}  # the loaded module a script's module block stands for; nothing at a file's top level
-    top::Dict{Symbol,Module}     # each loaded top-level module by name, where a path with no leading dot opens
+    bound::Dict{Symbol,Module}                   # name -> the loaded module it binds
+    imported::Dict{Symbol,Tuple{Module,Symbol}}  # name -> (owner module, target name) from an import list or const alias
+    defined::Set{Symbol}                         # top-level names defined by the script itself (shadowing used/Base/Core)
+    used::Vector{Module}                         # modules a `using` line brings in whole, whose exported names the script sees
+    home::Union{Nothing,Module}                  # the loaded module a script's module block stands for; nothing at a file's top level
+    top::Dict{Symbol,Module}                     # each loaded top-level module by name, where a path with no leading dot opens
 end
 
-# The names a script binds before any line of its own: Core and Base, as every module does, and the package.
+# The names a script binds before any line of its own: Core and Base, as every module does, and the package
 function ScriptNames(modules::ReachModules, home)
     package = modules.package
     bound = Dict{Symbol,Module}(:Core => Core, :Base => Base)
     bound[nameof(package)] = package
-    ScriptNames(bound, Module[], home, modules.top)
+    imported = Dict{Symbol,Tuple{Module,Symbol}}()
+    defined = Set{Symbol}()
+    ScriptNames(bound, imported, defined, Module[], home, modules.top)
 end
 
 function bound_module(script::ScriptNames, name::Symbol)
@@ -297,9 +301,13 @@ function bind_clause!(script::ScriptNames, clause::ImportClause)
     for item in clause.items
         length(item.path) == 1 || continue
         isnothing(item.bound) && continue
-        member = bound_module(named, only(item.path))
-        isnothing(member) && continue
-        script.bound[item.bound] = member
+        target = only(item.path)
+        member = bound_module(named, target)
+        if !isnothing(member)
+            script.bound[item.bound] = member
+        else
+            script.imported[item.bound] = (named, target)
+        end
     end
 end
 
@@ -331,8 +339,19 @@ function note_alias!(walk::CodeWalk{ScriptNames}, node)
         alias = node_symbol(sides[1])
         isnothing(alias) && continue
         aliased = qualifier_module(walk, sides[2])
-        isnothing(aliased) && continue
-        walk.names.bound[alias] = aliased
+        if !isnothing(aliased)
+            walk.names.bound[alias] = aliased
+            continue
+        end
+        # A `const A = Mod.B` alias of a non-module constant resolves through the module its qualifier names
+        JS.kind(sides[2]) == K"." || continue
+        parts = child_nodes(sides[2])
+        child_count(parts) == 2 || continue
+        holder = qualifier_module(walk, parts[1])
+        target = named_symbol(parts[2])
+        if !isnothing(holder) && !isnothing(target)
+            walk.names.imported[alias] = (holder, target)
+        end
     end
 end
 

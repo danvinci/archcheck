@@ -143,3 +143,557 @@ end
     abstract_rows = [(string(finding.mod), finding.symbol, ev(finding, :declared)) for finding in abstract_reads]
     @test abstract_rows == [("Side", "AbstractRead.Plate.gauge", "abstract")]
 end
+
+@testset "a binding from a loop-jump arm or beside an undeclared arm reaches the read after the join" begin
+    joined_pkg = load_package("JoinedArms", """
+    include("owner/Owner.jl")
+    using .Owner
+    include("user/User.jl")
+    using .User
+    """, [
+        "owner/Owner.jl" => """
+        module Owner
+        export Box, make_box, open_box, load_box
+        struct Box
+            secret::Int
+        end
+        make_box()::Box = Box(1)
+        open_box() = Box(2)
+        load_box() = Box(3)
+        end
+        """,
+        "user/User.jl" => """
+        module User
+        using ..Owner: make_box, open_box, load_box
+        function break_arm(items, env)
+            for item in items
+                if item > 1
+                    env = make_box()
+                    break
+                end
+            end
+            env.secret
+        end
+        function continue_arm(items, env)
+            for item in items
+                if item > 1
+                    env = make_box()
+                    continue
+                end
+            end
+            env.secret
+        end
+        function mixed_arms(choice::Int)
+            if choice == 1
+                box = make_box()
+            elseif choice == 2
+                box = open_box()
+            else
+                box = load_box()
+            end
+            box.secret
+        end
+        end
+        """,
+    ])
+    ctx = case_context(joined_pkg)
+    found = ArchCheck.run(ForeignFields(), ctx)
+    rows = sort!([(f.kind, f.symbol, f.line) for f in found])
+    @test rows == [
+        (:foreign_field, "Owner.Box.secret", 10),
+        (:foreign_field, "Owner.Box.secret", 19),
+        (:foreign_field, "Owner.Box.secret", 29),
+        (:undeclared_return, "Owner.load_box.secret", 29),
+        (:undeclared_return, "Owner.open_box.secret", 29),
+    ]
+end
+
+@testset "a call on a typed and undeclared operand reports the undeclared call once, unless its result fixes the type" begin
+    mixed_pkg = load_package("MixedOperands", """
+    abstract type Shape end
+    include("owner/Owner.jl")
+    using .Owner
+    include("user/User.jl")
+    using .User
+    """, [
+        "owner/Owner.jl" => """
+        module Owner
+        import ..Shape
+        export Box, load_boxes, load_box
+        struct Box <: Shape
+            secret::Int
+        end
+        load_boxes() = [Box(1)]
+        load_boxes(count::Int) = [Box(count)]
+        load_box() = Box(2)
+        end
+        """,
+        "user/User.jl" => """
+        module User
+        import ..Shape
+        using ..Owner: load_boxes, load_box
+        struct Mine <: Shape
+            secret::Int
+        end
+        pick(rows::Vector{Mine})::Mine = first(rows)
+        pick(rows) = first(rows)
+        function through_call(rows::Vector{Mine})
+            if isempty(rows)
+                rows = load_boxes()
+            end
+            last(rows).secret
+        end
+        function through_index(rows::Vector{Mine})
+            if isempty(rows)
+                rows = load_boxes()
+            end
+            rows[1].secret
+        end
+        function through_keyword(rows::Vector{Mine}, scores::Vector{Int})
+            if isempty(rows)
+                rows = load_boxes()
+            end
+            maximum(scores; init = rows).secret
+        end
+        function through_dispatch(rows::Vector{Mine})
+            if isempty(rows)
+                rows = load_boxes()
+            end
+            pick(rows).secret
+        end
+        function fixed_result(count::Int)
+            if count > 1
+                count = load_box()
+            end
+            string(count).ncodeunits
+        end
+        function two_methods(flag::Bool)
+            if flag
+                rows = load_boxes()
+            else
+                rows = load_boxes(1)
+            end
+            rows.size
+        end
+        function through_convert(shape::Mine, flag::Bool)
+            if flag
+                shape = load_box()
+            end
+            convert(Shape, shape).secret
+        end
+        function through_typeassert(shape::Mine, flag::Bool)
+            if flag
+                shape = load_box()
+            end
+            typeassert(shape, Shape).secret
+        end
+        function through_string(shape::Mine, flag::Bool)
+            if flag
+                shape = load_box()
+            end
+            string(shape).secret
+        end
+        function through_container(rows::Vector{Mine})
+            if isempty(rows)
+                rows = load_boxes()
+            end
+            pair = tuple(last(rows), 1)
+            pair[1].secret
+        end
+        end
+        """,
+    ])
+    ctx = case_context(mixed_pkg)
+    found = ArchCheck.run(ForeignFields(), ctx)
+    rows = sort!([(f.kind, f.symbol, f.line) for f in found])
+    @test rows == [
+        (:undeclared_return, "Owner.load_box.secret", 51),
+        (:undeclared_return, "Owner.load_box.secret", 57),
+        (:undeclared_return, "Owner.load_boxes.secret", 13),
+        (:undeclared_return, "Owner.load_boxes.secret", 19),
+        (:undeclared_return, "Owner.load_boxes.secret", 25),
+        (:undeclared_return, "Owner.load_boxes.secret", 31),
+        (:undeclared_return, "Owner.load_boxes.secret", 70),
+        (:undeclared_return, "Owner.load_boxes.size", 45),
+    ]
+end
+
+@testset "a labelled jump's binding reaches the reads after the loop or block it names, and none before" begin
+    label_pkg = load_package("LabelledJumps", """
+    include("owner/Owner.jl")
+    using .Owner
+    include("user/User.jl")
+    using .User
+    """, [
+        "owner/Owner.jl" => """
+        module Owner
+        export make_box
+        struct Box
+            secret::Int
+        end
+        make_box()::Box = Box(1)
+        end
+        """,
+        "user/User.jl" => """
+        module User
+        using ..Owner: make_box
+        struct Mine
+            secret::Int
+        end
+        function break_outer(items, own::Mine)
+            env = own
+            @label outer for limit in items
+                for item in items
+                    if item > limit
+                        env = make_box()
+                        break outer
+                    end
+                    env = own
+                end
+                env.secret
+                env = own
+            end
+            env.secret
+        end
+        function continue_outer(items, own::Mine)
+            env = own
+            @label outer for limit in items
+                for item in items
+                    item > limit && (env = make_box(); continue outer)
+                    env = own
+                end
+                env.secret
+                env = own
+            end
+            env.secret
+        end
+        function break_block(flag::Bool, own::Mine)
+            env = own
+            @label search begin
+                while true
+                    flag && (env = make_box(); break search)
+                    break
+                end
+                env.secret
+                env = own
+            end
+            env.secret
+        end
+        function break_unnamed(flag::Bool, own::Mine)
+            env = own
+            @label begin
+                if flag
+                    env = make_box()
+                    break
+                end
+                env = own
+            end
+            env.secret
+        end
+        end
+        """,
+    ], "[compat]\njulia = \"1.14\"\n")
+    ctx = case_context(label_pkg)
+    found = ArchCheck.run(ForeignFields(), ctx)
+    rows = sort!([(f.symbol, f.line) for f in found])
+    @test rows == [("Owner.Box.secret", line) for line in (19, 31, 43, 54)]
+end
+
+@testset "a loop's exit takes no binding from a path that cannot leave it" begin
+    exit_pkg = load_package("LoopExits", """
+    include("owner/Owner.jl")
+    using .Owner
+    include("user/User.jl")
+    using .User
+    """, [
+        "owner/Owner.jl" => """
+        module Owner
+        export make_box
+        struct Box
+            secret::Int
+        end
+        make_box()::Box = Box(1)
+        end
+        """,
+        "user/User.jl" => """
+        module User
+        using ..Owner: make_box
+        struct Mine
+            secret::Int
+        end
+        function endless_carried(done::Bool, own::Mine)
+            env = own
+            while true
+                if done
+                    break
+                end
+                env = make_box()
+            end
+            env.secret
+        end
+        function endless_continue_to_break(steps::Vector{Symbol}, own::Mine)
+            env = own
+            while true
+                step = popfirst!(steps)
+                if step === :retry
+                    env = make_box()
+                    continue
+                else
+                    break
+                end
+            end
+            env.secret
+        end
+        function endless_replaces_entry(own::Mine)
+            env = make_box()
+            while true
+                env = own
+                break
+            end
+            env.secret
+        end
+        function both_arms_jump(items, own::Mine)
+            env = own
+            for item in items
+                env = make_box()
+                if item > 1
+                    env = own
+                    break
+                else
+                    env = own
+                    continue
+                end
+            end
+            env.secret
+        end
+        function no_turns(items, own::Mine)
+            env = make_box()
+            for item in items
+                env = own
+                break
+            end
+            env.secret
+        end
+        end
+        """,
+    ])
+    ctx = case_context(exit_pkg)
+    found = ArchCheck.run(ForeignFields(), ctx)
+    rows = sort!([(f.symbol, f.line) for f in found])
+    @test rows == [("Owner.Box.secret", 14), ("Owner.Box.secret", 27), ("Owner.Box.secret", 57)]
+end
+
+@testset "a loop jump's binding reaches the reads after its loop, and none later in the same body" begin
+    jump_pkg = load_package("LoopJumps", """
+    include("owner/Owner.jl")
+    using .Owner
+    include("user/User.jl")
+    using .User
+    """, [
+        "owner/Owner.jl" => """
+        module Owner
+        export make_box
+        struct Box
+            secret::Int
+        end
+        make_box()::Box = Box(1)
+        end
+        """,
+        "user/User.jl" => """
+        module User
+        using ..Owner: make_box
+        struct Mine
+            secret::Int
+        end
+        function same_body(items, own::Mine)
+            for item in items
+                env = own
+                if item > 1
+                    env = make_box()
+                    continue
+                end
+                env.secret
+            end
+        end
+        function after_break(items, own::Mine)
+            env = own
+            for item in items
+                if item > 1
+                    env = make_box()
+                    break
+                end
+                env = own
+            end
+            env.secret
+        end
+        function after_while(items, own::Mine)
+            env = own
+            while !isempty(items)
+                pop!(items) > 1 && (env = make_box(); break)
+                env = own
+            end
+            env.secret
+        end
+        function after_inner(items, own::Mine)
+            env = own
+            for limit in items
+                for item in items
+                    if item > limit
+                        env = make_box()
+                        break
+                    end
+                    env = own
+                end
+                env.secret
+                env = own
+            end
+            env.secret
+        end
+        function inside_arm(items)
+            for item in items
+                if item > 1
+                    box = make_box()
+                    box.secret
+                    continue
+                end
+            end
+        end
+        end
+        """,
+    ])
+    ctx = case_context(jump_pkg)
+    found = ArchCheck.run(ForeignFields(), ctx)
+    lines = sort!([f.line for f in found if f.symbol == "Owner.Box.secret"])
+    @test lines == [25, 33, 45, 54]
+    @test length(found) == length(lines)
+end
+
+@testset "branch isolation, branch joins, inner keyword returns, union-member skipping, open abstract subtypes, and script dirs" begin
+    branch_pkg = load_package("BranchFields", """
+    include("owner/Owner.jl")
+    using .Owner
+    include("user/User.jl")
+    using .User
+    """, [
+        "owner/Owner.jl" => """
+        module Owner
+        export Box, Empty, Item, OpenA, OpenB, InnerBuilt, make_box, build_inner
+        abstract type Item end
+        \"\"\"Public box with one closed and one open field\"\"\"
+        struct Box
+            secret::Int
+            \"\"\"documented label\"\"\"
+            label::String
+        end
+        struct Empty end
+        \"\"\"Open subtype A\"\"\"
+        struct OpenA <: Item
+            \"\"\"documented code\"\"\"
+            code::Int
+        end
+        \"\"\"Open subtype B\"\"\"
+        struct OpenB <: Item
+            \"\"\"documented code\"\"\"
+            code::Int
+        end
+        \"\"\"Struct with a global keyword constructor inside the struct block\"\"\"
+        struct InnerBuilt
+            secret::Int
+            global function build_inner(v::Int; flag::Bool = false)::InnerBuilt
+                new(flag ? v : 0)
+            end
+        end
+        make_box()::Box = Box(1, "a")
+        end
+        """,
+        "user/User.jl" => """
+        module User
+        using ..Owner: Box, Empty, Item, make_box, build_inner
+        function sibling_branch(flag::Bool, x)
+            if flag
+                x = make_box()
+                return x.label
+            else
+                return x.secret
+            end
+        end
+        function after_both_rebind(flag::Bool, other)
+            y = make_box()
+            if flag
+                y = other
+            else
+                y = other
+            end
+            y.secret
+        end
+        function after_one_rebind(flag::Bool, other)
+            y = make_box()
+            if flag
+                y = other
+            end
+            y.secret
+        end
+        function assign_in_guard(env)
+            if isnothing(env)
+                env = make_box()
+            end
+            env.secret
+        end
+        function assign_both_calls(flag::Bool)
+            if flag
+                z = make_box()
+            else
+                z = build_inner(1)
+            end
+            z.secret
+        end
+        function union_read(value::Union{Empty,Box})
+            value.label
+        end
+        function open_abstract_read(item::Item)
+            item.code
+        end
+        end
+        """,
+    ])
+    scripts = joinpath(branch_pkg.root, "scripts")
+    mkpath(scripts)
+    write(joinpath(scripts, "tool.jl"), """
+    using BranchFields.Owner: Box, build_inner
+    struct LocalBox
+        secret::Int
+    end
+    read_secret(box::Box) = box.secret
+    read_label(box::Box) = box.label
+    read_local(box::LocalBox) = box.secret
+    function read_inner()
+        built = build_inner(1; flag = true)
+        built.secret
+    end
+    """)
+    write(joinpath(scripts, "shadow.jl"), """
+    using BranchFields.Owner
+    struct Box
+        secret::Int
+    end
+    read_own(box::Box) = box.secret
+    """)
+    ctx = case_context(branch_pkg; entry_dirs = [scripts])
+    src_found = ArchCheck.run(ForeignFields(), ctx)
+    src_rows = sort!([(f.mod, f.symbol, f.line) for f in src_found if f.kind === :foreign_field])
+    @test src_rows == [
+        (:User, "Owner.Box.secret", 25),
+        (:User, "Owner.Box.secret", 31),
+        (:User, "Owner.Box.secret", 39),
+        (:User, "Owner.InnerBuilt.secret", 39),
+    ]
+    all_found = ArchCheck.run(ForeignFields(dirs = ["scripts"]), ctx)
+    script_rows = sort!([(f.mod, f.file, f.symbol, ev(f, :declared)) for f in all_found
+                         if f.kind === :foreign_field && f.mod === :Entry])
+    @test script_rows == [
+        (:Entry, joinpath("scripts", "tool.jl"), "Owner.Box.secret", "field"),
+        (:Entry, joinpath("scripts", "tool.jl"), "Owner.InnerBuilt.secret", "field"),
+    ]
+    @test isempty(filter(f -> f.kind === :undeclared_return, all_found))
+    @test_throws ArgumentError ArchCheck.run(ForeignFields(dirs = ["missing"]), ctx)
+end

@@ -14,6 +14,13 @@ function is_within(path, dir)
     relative != ".." && !startswith(relative, "../")
 end
 
+# A path sits in a directory when it is that directory or a file inside it
+function is_under(path::AbstractString, directory::AbstractString)
+    normalized = rstrip(normpath(directory), '/')
+    path == normalized && return true
+    startswith(path, normalized * "/")
+end
+
 function is_include_call(node)
     JS.kind(node) == K"call" || return false
     children = child_nodes(node)

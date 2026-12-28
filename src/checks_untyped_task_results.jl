@@ -8,7 +8,7 @@ kinds(::UntypedTaskResults) = (:untyped_task_result => :advisory,)
 run(::UntypedTaskResults, ctx) = check_untyped_task_results(ctx.index, ctx.root)
 
 # The global value a non-operator call or broadcast invokes, or nothing
-function called_global(scan::FileScan, home::Module, node)
+function called_global(scan::FileScan, home::Union{Module,ScriptNames}, node)
     kind = JS.kind(node)
     is_call = kind == K"call" || kind == K"dotcall"
     is_call || return nothing

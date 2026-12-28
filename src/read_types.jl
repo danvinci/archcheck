@@ -83,6 +83,41 @@ struct UndeclaredCall
     methods::Vector{Method}     # matching methods without a declared return type
 end
 
+# What a value traces to when typed branch arms join undeclared calls, or several undeclared calls join
+struct BranchOutcome{T}
+    type::T                              # union of the typed arms' types; nothing when no arm is typed
+    undeclared::Vector{UndeclaredCall}   # each distinct undeclared call among the arms
+end
+
+# The type an outcome names; nothing when it traces only to undeclared calls or to nothing
+typed_part(outcome::Type) = outcome
+typed_part(outcome::BranchOutcome) = outcome.type
+typed_part(::Union{Nothing,UndeclaredCall}) = nothing
+
+# Every undeclared package call an outcome traces to
+undeclared_calls(outcome::BranchOutcome) = outcome.undeclared
+undeclared_calls(outcome::UndeclaredCall) = UndeclaredCall[outcome]
+undeclared_calls(::Union{Nothing,Type}) = UndeclaredCall[]
+
+# One entry per callee: a second call to it adds its methods, so one read reports the callee once
+function add_undeclared_call!(calls::Vector{UndeclaredCall}, call::UndeclaredCall)
+    position = findfirst(seen -> seen.callee == call.callee, calls)
+    if isnothing(position)
+        push!(calls, call)
+        return calls
+    end
+    matching = union(calls[position].methods, call.methods)
+    calls[position] = UndeclaredCall(call.callee, matching)
+    calls
+end
+
+# The outcome holding a typed part and these calls: the bare type or call when that is all there is
+function merged_outcome(@nospecialize(typed), calls::Vector{UndeclaredCall})
+    isempty(calls) && return typed
+    isnothing(typed) && length(calls) == 1 && return only(calls)
+    BranchOutcome(typed, calls)
+end
+
 # One field read whose receiver traces to an undeclared package call
 struct UndeclaredRead
     callee::String              # module-qualified callee name
@@ -121,13 +156,17 @@ struct TupleStep{D}
     position::Int                      # element index, 1-based
 end
 
-# A bound value's type, computed on the first read; the three steps are the whole set
-mutable struct Deferred
-    const step::Union{ReceiverStep{Deferred},IteratedStep{Deferred},TupleStep{Deferred}}  # the step this value holds
-    result::Union{Nothing,NoComputedType,ComputedType,UndeclaredCall}  # absent until the step has run
+struct BranchStep{D}
+    options::Vector{Union{Type,D}}     # distinct bindings merged across live branch arms
 end
 
-function Deferred(step::Union{ReceiverStep{Deferred},IteratedStep{Deferred},TupleStep{Deferred}})
+# A bound value's type, computed on the first read; the four steps are the whole set
+mutable struct Deferred
+    const step::Union{ReceiverStep{Deferred},IteratedStep{Deferred},TupleStep{Deferred},BranchStep{Deferred}}  # the step this value holds
+    result::Union{Nothing,NoComputedType,ComputedType,UndeclaredCall,BranchOutcome}  # absent until the step has run
+end
+
+function Deferred(step::Union{ReceiverStep{Deferred},IteratedStep{Deferred},TupleStep{Deferred},BranchStep{Deferred}})
     Deferred(step, nothing)
 end
 
@@ -137,8 +176,8 @@ resolved(_state, T::Type) = T
 function resolved(state, deferred::Deferred)
     held = computed_result(state, deferred)
     held isa ComputedType && return held.type
-    held isa UndeclaredCall && return held
-    nothing
+    held isa NoComputedType && return nothing
+    held
 end
 
 # The step's value, stored once the first read asks for it
@@ -148,10 +187,10 @@ function computed_result(state, deferred::Deferred)
     value = step_value(state, deferred.step)
     if isnothing(value)
         deferred.result = NoComputedType()
-    elseif value isa UndeclaredCall
-        deferred.result = value
-    else
+    elseif value isa Type
         deferred.result = ComputedType(value)
+    else
+        deferred.result = value
     end
     deferred.result
 end
@@ -169,16 +208,33 @@ const DeclaredTypes = IdDict{Tuple{Any,Any},DeclaredResult}
 # One run's iterate steps, keyed by signature; identity on Any keeps each signature as itself
 const IterateSteps = IdDict{Any,Union{Nothing,DataType}}
 
-# One file's reads, walked in the namespace of the module that owns the file
-struct ReadState{E,U,C,D,S}
-    mod::Module                      # the file's module, where annotations and callees resolve
+# Sentinel label for an unlabelled `break`, `continue`, loop or block
+const NO_LABEL = Symbol("")
+
+# One `break` or `continue` whose target is still being walked
+struct PendingJump{S}
+    label::Symbol                    # the loop or block it names; NO_LABEL for the innermost one
+    is_break::Bool                   # a `break` leaves its target; a `continue` starts the loop's next turn
+    scope::S                         # the bindings where the jump is written
+end
+
+# One file's reads, walked in the namespace of the module or script that owns the file
+struct ReadState{N,E,U,C,D,S}
+    mod::N                           # the file's module or script namespace, where annotations and callees resolve
     scan::FileScan                   # the index record naming the local each identifier names
     project::Set{Module}             # loaded modules of the package being checked
+    structs::Base.IdSet{DataType}    # concrete structs the package defines
     reads::Vector{E}                 # reads on typed receivers
     undeclared::Vector{U}            # reads tracing to undeclared package calls
     inferred::C                      # the run's outside inference cache behind its lock
     declared::D                      # the run's package declared-return cache behind its lock
     steps::S                         # the run's iterate-step cache behind its lock
+    jumps::Vector{PendingJump{ScopeTypes}}   # jumps written so far that no enclosing loop or block has taken
+end
+
+# A walk starts with no pending jump
+function ReadState(mod, scan, project, structs, reads, undeclared, inferred, declared, steps)
+    ReadState(mod, scan, project, structs, reads, undeclared, inferred, declared, steps, PendingJump{ScopeTypes}[])
 end
 
 # Whether `table` holds an answer for `key`, and that answer; unspecialized so one lookup serves every key
@@ -201,14 +257,53 @@ end
 
 is_local(state, node) = !isnothing(local_binding(state.scan, node))
 
+# Walk constant module bindings from `value` along `path[start:end]`
+function descend_constant(@nospecialize(value), path, start::Int)
+    current = value
+    last_index = lastindex(path)
+    for index in start:last_index
+        name = path[index]
+        current isa Module && isdefined(current, name) && isconst(current, name) || return nothing
+        current = getfield(current, name)
+    end
+    current
+end
+
 # The value a dotted path binds in `mod` when every binding along it is constant; nothing otherwise
 function constant_value(mod::Module, path)
-    value = mod
-    for name in path
-        value isa Module && isdefined(value, name) && isconst(value, name) || return nothing
-        value = getfield(value, name)
+    descend_constant(mod, path, firstindex(path))
+end
+
+# The constant a bare name resolves to in an entry script: its own imports, `using` exports, Base, Core
+function script_constant(names::ScriptNames, head::Symbol)
+    bound_mod = get(names.bound, head, nothing)
+    isnothing(bound_mod) || return bound_mod
+    imported = get(names.imported, head, nothing)
+    if !isnothing(imported)
+        owner, target = imported
+        is_bound = isdefined(owner, target) && isconst(owner, target)
+        return is_bound ? getfield(owner, target) : nothing
     end
-    value
+    head in names.defined && return nothing
+    for used in names.used
+        Base.isexported(used, head) || continue
+        is_bound = isdefined(used, head) && isconst(used, head)
+        is_bound && return getfield(used, head)
+    end
+    for implicit in (Base, Core)
+        Base.isexported(implicit, head) || continue
+        is_bound = isdefined(implicit, head) && isconst(implicit, head)
+        is_bound && return getfield(implicit, head)
+    end
+    nothing
+end
+
+function constant_value(names::ScriptNames, path)
+    isempty(path) && return nothing
+    first_idx = firstindex(path)
+    value = script_constant(names, path[first_idx])
+    isnothing(value) && return nothing
+    descend_constant(value, path, first_idx + 1)
 end
 
 # Julia reports a rejected type application as one of these two errors
@@ -251,7 +346,7 @@ function written_parameter(mod, node)
 end
 
 # The type `node` writes in `mod`, parameters applied; nothing when any part stays unresolved
-function written_type(mod::Module, node)
+function written_type(mod::Union{Module,ScriptNames}, node)
     if JS.kind(node) == K"curly"
         parts = child_nodes(node)
         child_count(parts) == 0 && return nothing
@@ -329,7 +424,7 @@ function declared_field_type(T, field)
     Union{declared...}
 end
 
-# The type a receiver has, or an undeclared call origin when a package call left it untyped
+# The type a receiver has, beside the undeclared package calls that leave some or all of it untyped
 function receiver_type(state, scope, node)
     if node.val isa Symbol
         key = type_key(state, node)
@@ -346,15 +441,17 @@ function receiver_type(state, scope, node)
     children = child_nodes(node)
     child_count(children) != 2 && return nothing
     base = receiver_type(state, scope, children[1])
-    base isa UndeclaredCall && return base
     field = children[2].val
-    (isnothing(base) || !(field isa Symbol)) && return nothing
-    declared_field_type(base, field)
+    field isa Symbol || return nothing
+    typed = typed_part(base)
+    member = isnothing(typed) ? nothing : declared_field_type(typed, field)
+    merged_outcome(member, undeclared_calls(base))
 end
 
 # The type of a literal, or of the constant a global name binds; nothing for anything else
 function value_type(state, node)
     JS.kind(node) == K"string" && return String
+    JS.kind(node) == K"cmdstring" && return Cmd
     value = node.val
     isnothing(value) && return nothing
     value isa Symbol || return typeof(value)
@@ -364,16 +461,25 @@ function value_type(state, node)
     Core.Typeof(bound)
 end
 
-# What the scan knows of an argument's type (Any when unknown) and any undeclared call origin it carries
-function argument_type(state, scope, node)
-    known = receiver_type(state, scope, node)
-    known isa UndeclaredCall && return (type = Any, undeclared = known)
-    if isnothing(known)
+# Push an argument's type, with Any in `widened` for a mixed one and its calls in `mixed`; return its call origin
+function push_argument!(types, widened, mixed, state, scope, node)
+    outcome = receiver_type(state, scope, node)
+    calls = undeclared_calls(outcome)
+    known = typed_part(outcome)
+    if isnothing(known) && isempty(calls)
         known = value_type(state, node)
     end
-    isnothing(known) && return (type = Any, undeclared = nothing)
-    resolved_type = has_free_variables(known) ? Any : known
-    (type = resolved_type, undeclared = nothing)
+    is_unknown = isnothing(known) || has_free_variables(known)
+    argument = is_unknown ? Any : known
+    push!(types, argument)
+    is_mixed = !is_unknown && !isempty(calls)
+    push!(widened, is_mixed ? Any : argument)
+    if is_mixed
+        for call in calls
+            add_undeclared_call!(mixed, call)
+        end
+    end
+    merged_outcome(nothing, calls)
 end
 
 # T when it is one concrete type; nothing for a Union, an abstract type or Any
@@ -671,34 +777,11 @@ Base.@nospecializeinfer function known_inferred_type(
     kept_answer!(state.inferred, key, found)
 end
 
-# The NamedTuple type a call's keyword arguments form, plus any undeclared call origin among keyword values
-function keywords_type(state, scope, keywords)
-    names = Symbol[]
-    types = Any[]
-    origin = nothing
-    for keyword in keywords
-        key = keyword
-        value = keyword
-        if JS.kind(keyword) == K"="
-            pair = child_nodes(keyword)
-            key = first(pair)
-            value = last(pair)
-        end
-        key.val isa Symbol || return nothing
-        push!(names, key.val)
-        arg = argument_type(state, scope, value)
-        push!(types, arg.type)
-        if isnothing(origin) && !isnothing(arg.undeclared)
-            origin = arg.undeclared
-        end
-    end
-    named = NamedTuple{Tuple(names), Tuple{types...}}
-    (named = named, undeclared = origin)
-end
-
-# Collect positional types, keyword nodes, and the first undeclared call origin from call operands
+# A call's positional and keyword argument types, each beside its widened form; nothing for a splat or a `do` block
 function collect_call_operands(state, scope, operands)
     positional = Any[]
+    widened = Any[]
+    mixed = UndeclaredCall[]
     keywords = JS.SyntaxNode[]
     origin = nothing
     for operand in operands
@@ -710,57 +793,80 @@ function collect_call_operands(state, scope, operands)
         elseif kind == K"..." || kind == K"do"
             return nothing
         else
-            arg = argument_type(state, scope, operand)
-            push!(positional, arg.type)
-            if isnothing(origin) && !isnothing(arg.undeclared)
-                origin = arg.undeclared
+            carried = push_argument!(positional, widened, mixed, state, scope, operand)
+            if isnothing(origin)
+                origin = carried
             end
         end
     end
-    (positional = positional, keywords = keywords, undeclared = origin)
+    names = Symbol[]
+    types = Any[]
+    widened_types = Any[]
+    for keyword in keywords
+        key = keyword
+        value = keyword
+        if JS.kind(keyword) == K"="
+            pair = child_nodes(keyword)
+            key = first(pair)
+            value = last(pair)
+        end
+        key.val isa Symbol || return nothing
+        push!(names, key.val)
+        carried = push_argument!(types, widened_types, mixed, state, scope, value)
+        if isnothing(origin)
+            origin = carried
+        end
+    end
+    named = nothing
+    widened_named = nothing
+    if !isempty(names)
+        keys_tuple = Tuple(names)
+        named = NamedTuple{keys_tuple, Tuple{types...}}
+        widened_named = NamedTuple{keys_tuple, Tuple{widened_types...}}
+    end
+    (; positional, widened, named, widened_named, undeclared = origin, mixed)
+end
+
+# What inference is asked for a call: `f` at its positional types, or `kwcall` when it passes keywords
+Base.@nospecializeinfer function call_query(@nospecialize(f), positional, @nospecialize(named))
+    isnothing(named) && return (callee = f, signature = Tuple{positional...})
+    signature = Tuple{named, Core.Typeof(f), positional...}
+    (callee = Core.kwcall, signature = signature)
+end
+
+# Concrete, or abstract with no parameters to carry an operand in and no package struct under it
+function is_fixed_bound(@nospecialize(bound), structs::Base.IdSet{DataType})
+    bound isa DataType && bound !== Any || return false
+    isconcretetype(bound) && return true
+    isempty(bound.parameters) || return false
+    !any(body -> body <: bound, structs)
 end
 
 # The concrete type Julia infers for applying outside function f to these operands, or an operand's undeclared origin
 function inferred_result(state, scope, @nospecialize(f), operands)
     collected = collect_call_operands(state, scope, operands)
     isnothing(collected) && return nothing
-    positional = collected.positional
-    keywords = collected.keywords
-    origin = collected.undeclared
-    if isempty(keywords)
-        signature = Tuple{positional...}
-        typed = known_inferred_type(state, f, signature)
-        return isnothing(typed) ? origin : typed
-    end
-    kw = keywords_type(state, scope, keywords)
-    isnothing(kw) && return nothing
-    if isnothing(origin)
-        origin = kw.undeclared
-    end
-    callee_type = Core.Typeof(f)
-    signature = Tuple{kw.named, callee_type, positional...}
-    typed = known_inferred_type(state, Core.kwcall, signature)
-    isnothing(typed) ? origin : typed
+    asked = call_query(f, collected.positional, collected.named)
+    typed = known_inferred_type(state, asked.callee, asked.signature)
+    isnothing(typed) && return collected.undeclared
+    isempty(collected.mixed) && return typed
+    widened = call_query(f, collected.widened, collected.widened_named)
+    bound = inferred_return_type(widened.callee, widened.signature)
+    is_fixed_bound(bound, state.structs) ? typed : merged_outcome(typed, collected.mixed)
 end
 
 # Type a package function call from declared return types without calling inference
 function declared_result(state, scope, @nospecialize(fn), owner::Module, operands)
     collected = collect_call_operands(state, scope, operands)
     isnothing(collected) && return nothing
-    positional = collected.positional
-    keywords = collected.keywords
-    origin = collected.undeclared
-    positional_sig = Tuple{positional...}
-    has_kw = !isempty(keywords)
-    if has_kw
-        kw = keywords_type(state, scope, keywords)
-        isnothing(kw) && return nothing
-        if isnothing(origin)
-            origin = kw.undeclared
-        end
-    end
+    has_kw = !isnothing(collected.named)
+    positional_sig = Tuple{collected.positional...}
     found = known_declared_result(state, fn, owner, positional_sig, has_kw)
-    isnothing(found) ? origin : found
+    isnothing(found) && return collected.undeclared
+    (found isa Type && !isempty(collected.mixed)) || return found
+    widened_sig = Tuple{collected.widened...}
+    fixed = known_declared_result(state, fn, owner, widened_sig, has_kw)
+    fixed isa Type ? found : merged_outcome(found, collected.mixed)
 end
 
 # The identifier a dotted path starts at: `a` in `a.b.c`
@@ -773,7 +879,7 @@ function path_root(node)
 end
 
 # The constant a name or dotted path binds in `mod`; nothing when shadowed by a local or non-constant
-function global_value(scan::FileScan, mod::Module, node)
+function global_value(scan::FileScan, mod::Union{Module,ScriptNames}, node)
     path = dotted_names(node)
     isnothing(path) && return nothing
     root = path_root(node)
@@ -807,17 +913,21 @@ function call_type(state, scope, node)
     inferred_result(state, scope, fn, operands)
 end
 
-# The element a loop over a collection binds, or the collection's undeclared call origin
+# The element a loop over a collection binds, beside the collection's undeclared calls
 function iterated_element(state, @nospecialize(collection))
-    collection_value = resolved(state, collection)
-    collection_value isa UndeclaredCall && return collection_value
-    (isnothing(collection_value) || has_free_variables(collection_value)) && return nothing
-    steps = state.steps
-    first_signature = Tuple{collection_value}
+    outcome = resolved(state, collection)
+    element = element_type(state.steps, typed_part(outcome))
+    merged_outcome(element, undeclared_calls(outcome))
+end
+
+# The one element type iteration infers for a collection type; nothing when it is unknown or changes between steps
+function element_type(steps, @nospecialize(collection_type))
+    (isnothing(collection_type) || has_free_variables(collection_type)) && return nothing
+    first_signature = Tuple{collection_type}
     first_step = iterate_step(steps, first_signature)
     isnothing(first_step) && return nothing
     step_state = fieldtype(first_step, 2)
-    next_signature = Tuple{collection_value, step_state}
+    next_signature = Tuple{collection_type, step_state}
     next_step = iterate_step(steps, next_signature)
     next_step == first_step || return nothing
     element = fieldtype(first_step, 1)
@@ -841,12 +951,13 @@ function iterate_step(steps, signature)
     kept_answer!(steps, signature, step)
 end
 
-# The type of the value at a position of a destructured tuple, or its undeclared call origin
+# The type of the value at a position of a destructured tuple, beside the tuple's undeclared calls
 function tuple_element(state, @nospecialize(destructured), position)
-    tuple_value = resolved(state, destructured)
-    tuple_value isa UndeclaredCall && return tuple_value
-    tuple_value isa DataType && tuple_value <: Tuple && isconcretetype(tuple_value) || return nothing
-    position <= fieldcount(tuple_value) ? fieldtype(tuple_value, position) : nothing
+    outcome = resolved(state, destructured)
+    typed = typed_part(outcome)
+    is_tuple = typed isa DataType && typed <: Tuple && isconcretetype(typed)
+    element = is_tuple && position <= fieldcount(typed) ? fieldtype(typed, position) : nothing
+    merged_outcome(element, undeclared_calls(outcome))
 end
 
 # Run the one step this deferred value holds; the receiver step rebuilds the scope frozen at the binding
@@ -860,6 +971,21 @@ function step_value(state, step::TupleStep)
     tuple_element(state, step.source, step.position)
 end
 
+function step_value(state, step::BranchStep)
+    types = Type[]
+    calls = UndeclaredCall[]
+    for option in step.options
+        outcome = resolved(state, option)
+        typed = typed_part(outcome)
+        isnothing(typed) || push!(types, typed)
+        for call in undeclared_calls(outcome)
+            add_undeclared_call!(calls, call)
+        end
+    end
+    typed_union = isempty(types) ? nothing : Union{types...}
+    merged_outcome(typed_union, calls)
+end
+
 # The type an assignment or loop binds from an expression: an alias shares its entry; a call, index or chain defers
 function value_source(state, scope, node)
     if node.val isa Symbol
@@ -867,6 +993,7 @@ function value_source(state, scope, node)
         return get(scope, key, nothing)
     end
     kind = JS.kind(node)
+    kind == K"cmdstring" && return Cmd
     (kind == K"call" || kind == K"ref" || kind == K".") || return nothing
     frozen = copy(scope)
     Deferred(ReceiverStep{Deferred}(frozen, node))

@@ -14,12 +14,13 @@ struct FileNode
     bodies::Vector{MethodBody}   # every method this code writes, nested ones included, with the names each binds
 end
 
-# One piece of code outside the loaded modules: an entry script, or an extension Julia has not loaded.
+# One piece of code outside the loaded modules: an entry script, or an extension Julia has not loaded
 struct EntryCode
     path::String          # an entry script's walked path, or an extension file's repo-relative path
     owner::Symbol         # :Entry for an entry script; the extension's name for an unloaded extension
     tree::JS.SyntaxNode   # the code
     scan::FileScan        # what the one walk recorded over it, each qualifier resolved as the code binds it
+    names::ScriptNames    # modules and imported constants bound by the code's own clauses
 end
 
 # One parsed method form, with the indexed code and the site the scan recorded for it.
@@ -646,14 +647,37 @@ function read_entry_file!(build::IndexBuild, modules::ReachModules, path, is_tes
     append!(build.scripts, codes)
 end
 
-# Each code root of a file outside the loaded modules, walked once with the names the code itself binds.
+# Top-level bindings the script declares itself, shadowing names from `using`, `Base` or `Core`
+function note_script_defined!(defined::Set{Symbol}, root::JS.SyntaxNode, scan::FileScan)
+    union!(defined, scan.funcs)
+    union!(defined, scan.types)
+    statements = child_nodes(root)
+    isnothing(statements) && return defined
+    for raw in statements
+        stmt = JS.kind(raw) == K"doc" ? last(child_nodes(raw)) : raw
+        kind = JS.kind(stmt)
+        if kind == K"const" || kind == K"global"
+            for decl in child_nodes(stmt)
+                JS.kind(decl) == K"=" || continue
+                lhs = first(child_nodes(decl))
+                _argname!(defined, lhs)
+            end
+        elseif kind == K"=" && !is_sig(first(child_nodes(stmt)))
+            _argname!(defined, first(child_nodes(stmt)))
+        end
+    end
+    defined
+end
+
+# Each code root of a file outside the loaded modules, walked once with the names the code itself binds
 function outside_codes(modules::ReachModules, path, owner::Symbol, tree)
     codes = EntryCode[]
     for root in code_roots(tree)
         home = script_home(modules, root)
         names = ScriptNames(modules, home)
         scan = scan_tree(root, names)
-        push!(codes, EntryCode(path, owner, root, scan))
+        note_script_defined!(names.defined, root, scan)
+        push!(codes, EntryCode(path, owner, root, scan, names))
     end
     codes
 end

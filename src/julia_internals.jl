@@ -206,11 +206,18 @@ end
 # `Base.kwarg_decl` lists the keywords a method declares, read from the keyword sorter lowering made for it.
 declares_keywords(method::Method) = !isempty(Base.kwarg_decl(method))
 
-"""The function holding the body of a method that declares keywords; nothing for any other method. `Base.bodyfunction`
-reads the body's name out of the keyword sorter's lowered code."""
+"The keyword-body function of a method declaring keywords, falling back to its lowered literal body closure"
 function body_function(method::Method)
     declares_keywords(method) || return nothing
-    Base.bodyfunction(method)
+    found = Base.bodyfunction(method)
+    isnothing(found) || return found
+    isdefined(method, :source) || return nothing
+    lowered = Base.uncompressed_ast(method)
+    lowered isa Core.CodeInfo || return nothing
+    for stmt in lowered.code
+        stmt isa Function && is_keyword_body_name(nameof(typeof(stmt))) && return stmt
+    end
+    nothing
 end
 
 # The methods a written one runs as: itself and, when it declares keywords, the body each call to it reaches
@@ -227,9 +234,8 @@ function statement_blocks(code::Vector{Any})
     [Core.Compiler.block_for_inst(graph, position) for position in eachindex(code)]
 end
 
-# A keyword body is the function lowering names `#name#kw_body#N`. Julia 1.14 records no flag for it. `bodyfunction`
-# points from the written method to that function, so the body is known by this name.
-const KEYWORD_BODY = r"^#[^#]+#kw_body#[0-9]+$"
+# Lowering names a keyword body `#name#kw_body#N` or `#name#kw_body#N#M` inside a struct block
+const KEYWORD_BODY = r"^#[^#]+#kw_body#[0-9]+(?:#[0-9]+)?$"
 
 """Whether a function or method name is a keyword body lowering built, `#name#kw_body#N`"""
 is_keyword_body_name(name::Symbol) = occursin(KEYWORD_BODY, string(name))
@@ -265,8 +271,15 @@ function type_text(@nospecialize(type))
     sprint(show, type; context)
 end
 
+"""The declared type of `home`'s binding `name`, `Any` when untyped, from `Core.get_binding_type`"""
+binding_type(home::Module, name::Symbol) = Core.get_binding_type(home, name)
+
 """The declared type of `home`'s binding `name` as evidence prints it, `Any` when untyped, from `Core.get_binding_type`"""
-type_text(home::Module, name::Symbol) = type_text(Core.get_binding_type(home, name))
+type_text(home::Module, name::Symbol) = type_text(binding_type(home, name))
+
+# Low-level file open and read-only flag (not exported or public in Base.Filesystem), kept at the internals boundary
+const FILESYSTEM_OPEN = Base.Filesystem.open
+const FILESYSTEM_RDONLY = Base.Filesystem.JL_O_RDONLY
 
 """A path loaded code recorded, repo-relative like an indexed site. A system image records a stdlib's files at the
 build machine's path; `Base.fixup_stdlib_path` maps them to this installation."""
