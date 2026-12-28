@@ -155,3 +155,43 @@ end
     check = CallerAllowlist((:f,), (), ("src/absent",))
     @test_throws ArgumentError ArchCheck.run(check, ctx)
 end
+
+@testset "CallerAllowlist checks indexed dirs and resolves object callees by identity including aliases" begin
+    obj_pkg = load_package("CallerObjPkg", """
+    import Base: getfield as grab
+    module Other
+    export getfield
+    getfield(x, k) = k
+    end
+    uses_core(x) = getfield(x, :a)
+    uses_alias(x) = grab(x, :a)
+    uses_other(x) = Other.getfield(x, :a)
+    uses_buf() = IOBuffer()
+    uses_parent(x) = parentmodule(x)
+    """)
+    scripts = joinpath(obj_pkg.root, "scripts")
+    mkpath(scripts)
+    write(joinpath(scripts, "tool.jl"), """
+    using CallerObjPkg: Other
+    script_core(x) = getfield(x, :a)
+    script_other(x) = Other.getfield(x, :a)
+    const M = parentmodule(Int)
+    """)
+    write(joinpath(scripts, "local_shadow.jl"), """
+    getfield(x, k) = k
+    uses_own(x) = getfield(x, :a)
+    """)
+    write(joinpath(scripts, "exempt.jl"), "const E = parentmodule(Int)\n")
+    ctx = case_context(obj_pkg; entry_dirs = [scripts])
+    allowed = (("src/CallerObjPkg.jl", :uses_core), ("src/CallerObjPkg.jl", :uses_buf), ("scripts/tool.jl", :script_core))
+    check = CallerAllowlist((Core.getfield, IOBuffer, :parentmodule), allowed, ("scripts/exempt.jl",); dirs = ["scripts"])
+    found = ArchCheck.run(check, ctx)
+    rows = sort!([(f.mod, f.file, f.symbol, ev(f, :references)) for f in found if f.kind === :unlisted_caller])
+    @test rows == [
+        (:CallerObjPkg, joinpath("src", "CallerObjPkg.jl"), "uses_alias", "grab"),
+        (:CallerObjPkg, joinpath("src", "CallerObjPkg.jl"), "uses_parent", "parentmodule"),
+        (:Entry, joinpath("scripts", "tool.jl"), "", "parentmodule"),
+    ]
+    @test isempty(filter(f -> f.kind === :stale_allowance, found))
+    @test_throws ArgumentError ArchCheck.run(CallerAllowlist((:parentmodule,), (); dirs = ["missing"]), ctx)
+end
