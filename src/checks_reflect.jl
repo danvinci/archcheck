@@ -61,6 +61,87 @@ function exported_names(mod::Module)
     filter(name -> name !== module_name && Base.isexported(mod, name), listed)
 end
 
+# Visibility rank of a binding in `mod`: 0 internal, 1 public, 2 exported
+const VISIBILITY_LABELS = ("internal", "public", "exported")
+
+function visibility_rank(mod::Module, name::Symbol)
+    Base.isexported(mod, name) && return 2
+    Base.ispublic(mod, name) && return 1
+    0
+end
+
+visibility_label(rank::Int) = VISIBILITY_LABELS[rank + 1]
+
+# Widest rank `owner` grants `value`: a function, type or module under any of its names, a plain value under `name`
+function owner_visibility_rank(owner::Module, name::Symbol, @nospecialize(value))
+    is_named_object = value isa Function || value isa Type || value isa Module
+    is_same_binding = isdefined(owner, name) && getfield(owner, name) === value
+    !is_named_object && is_same_binding && return visibility_rank(owner, name)
+    widest = 0
+    for binding in names(owner; all = true)
+        isdefined(owner, binding) || continue
+        getfield(owner, binding) === value || continue
+        rank = visibility_rank(owner, binding)
+        rank > widest && (widest = rank)
+        widest == 2 && return 2
+    end
+    widest
+end
+
+# First `export` or `public` statement naming `name` in `mod`'s indexed files; `fallback` when generated dynamically
+function publish_site(index::SourceIndex, key::Symbol, name::Symbol, fallback::Tuple{String,Int})
+    for file in index.files
+        file.mod === key || continue
+        for node in walk_nodes(file.tree)
+            kind = JS.kind(node)
+            (kind == K"export" || kind == K"public") || continue
+            children = child_nodes(node)
+            isnothing(children) && continue
+            for child in children
+                listed = child
+                if JS.kind(child) == K"var"
+                    parts = child_nodes(child)
+                    child_count(parts) >= 1 && (listed = first(parts))
+                end
+                named_symbol(listed) === name && return (file.path, source_line(node))
+            end
+        end
+    end
+    fallback
+end
+
+# visibility-widening: a module publishes a binding owned by another package module at a wider visibility than its owner
+function check_visibility_widening(mods, index::SourceIndex; strict::Bool)
+    project = Set{Module}(mods)
+    findings = Finding[]
+    for mod in mods
+        key = module_key(mod)
+        fallback = module_site(mod, index.repo)
+        for name in names(mod)
+            name === nameof(mod) && continue
+            isdefined(mod, name) || continue
+            value = getfield(mod, name)
+            value === mod && continue
+            owner = value isa Module ? parentmodule(value) : value_owner(mod, name, value)
+            (owner === mod || !(owner in project)) && continue
+            !strict && encloses(mod, owner) && continue
+            got_rank = visibility_rank(mod, name)
+            own_rank = owner_visibility_rank(owner, name, value)
+            got_rank > own_rank || continue
+            path, line = publish_site(index, key, name, fallback)
+            owner_key = string(module_key(owner))
+            got_label = visibility_label(got_rank)
+            own_label = visibility_label(own_rank)
+            evidence = Pair{Symbol,String}[:owner => owner_key, :owner_visibility => own_label, :visibility => got_label]
+            detail = "widens visibility of a binding owned by another module"
+            symbol = string(name)
+            finding = Finding(key, :visibility_widening, path, symbol, line, detail, evidence)
+            push!(findings, finding)
+        end
+    end
+    findings
+end
+
 # stale-export: Julia accepts `export foo` with no `foo`, so a deleted definition leaves the name exported
 # forever and no load ever complains.
 function check_stale_exports(mods; repo)

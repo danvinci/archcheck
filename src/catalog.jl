@@ -13,6 +13,7 @@ const CHECKS = (
     DeadCode(),
     BlanketExports(),
     StaleExports(),
+    VisibilityWidening(),
     ReachesInternal(),
     ImportedNames(),
     DeclaredModules(),

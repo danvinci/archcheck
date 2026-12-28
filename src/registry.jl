@@ -162,8 +162,13 @@ end
 DeadCode(; public_is_entry::Bool = true) = DeadCode(public_is_entry)
 """Runs in `CHECKS`. A module wrapper exports its whole namespace with `names` and `all` set."""
 struct BlanketExports <: Check end
-"""Runs in `CHECKS`. An exported name is undefined; a name a module only declares `public` is no export."""
+"""Runs in `CHECKS`. An exported name is undefined; a name a module only declares `public` is no export"""
 struct StaleExports <: Check end
+"""Runs in `CHECKS`. A module exports or declares public a binding owned by another package module at a wider visibility than its owner declares; with `strict`, a module enclosing the binding's owner counts too"""
+struct VisibilityWidening <: Check
+    strict::Bool   # a module enclosing the binding's owner counts
+end
+VisibilityWidening(; strict::Bool = false) = VisibilityWidening(strict)
 """Runs in `CHECKS`. Code reads a name through a module that neither exports it nor declares it public, one of the package's modules or any other: a step of a qualified path, a qualified method or macro name, or a name a `using` or `import` clause binds, in source files and entry scripts alike. A name one of the package's own modules owns, an extension's included, is a `reaches_own_internal`; any other owner's is a `reaches_internal`. `allowed` names the outside modules whose internals the package reads on purpose, each whole or as `module => (names...)`, and a name so allowed that nothing reads is a stale allowance, an error as `CallerAllowlist`'s is"""
 struct ReachesInternal{N} <: Check
     allowed::NTuple{N,Module}                   # outside modules whose internal names the package reads on purpose
@@ -215,8 +220,11 @@ end
 struct DeclaredModules <: Check end
 """Configured through `gate(...; checks)` by a package that holds its modules apart. A method is added to a function another of its modules owns and leaves unmarked public or undocumented."""
 struct DeclaredExtensions <: Check end
-"""Runs in `CHECKS`. Code reads a field of a struct another module owns (`foreign_field`), or reads a field on a value a package function returns when a method the call can match declares no return type (`undeclared_return`): a package function's declared return types its result, and the compiler is asked only about functions outside the package"""
-struct ForeignFields <: Check end
+"""Runs in `CHECKS`. Code reads a field of a struct another module owns (`foreign_field`), or reads a field on a value a package function returns when a method the call can match declares no return type (`undeclared_return`); `dirs` names indexed entry directories beyond src/ to check as well"""
+struct ForeignFields <: Check
+    dirs::Vector{String}   # indexed entry directories beyond src/ whose scripts the rule checks
+end
+ForeignFields(; dirs::Vector{String} = String[]) = ForeignFields(dirs)
 """Runs in `CHECKS`. A runtime type test on a method's own parameter, or a multi-branch `if`/`elseif` type-test chain on a local, picks a path"""
 struct TypeBranches <: Check end
 
@@ -259,6 +267,9 @@ kinds(::BlanketExports) = (:blanket_export => :advisory,)
 
 run(::StaleExports, ctx) = check_stale_exports(package_modules(ctx); repo = ctx.index.repo)
 kinds(::StaleExports) = (:stale_export => :advisory,)
+
+run(check::VisibilityWidening, ctx) = check_visibility_widening(package_modules(ctx), ctx.index; strict = check.strict)
+kinds(::VisibilityWidening) = (:visibility_widening => :advisory,)
 
 # One compiled run for every length of `allowed`.
 function run(@nospecialize(check::ReachesInternal), ctx)
@@ -307,7 +318,7 @@ end
 kinds(::DeclaredExtensions) = (:private_extension => :error,)
 
 # One walk types every field read, so both kinds come from it
-run(::ForeignFields, ctx) = check_foreign_fields(ctx.index, ctx.mods, ctx.recorded)
+run(check::ForeignFields, ctx) = check_foreign_fields(ctx.index, ctx.mods, ctx.recorded; dirs = check.dirs)
 kinds(::ForeignFields) = (:foreign_field => :advisory, :undeclared_return => :advisory)
 
 run(::TypeBranches, ctx) = check_type_branches(ctx.index, ctx.defined, ctx.recorded)

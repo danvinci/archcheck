@@ -331,6 +331,22 @@ end
     @test all(severity -> severity == "error", severities)
 end
 
+@testset "the report is written to a device and through a symlink whose target does not exist yet" begin
+    checks = (StaleExports(),)
+    pkg = MISSING_EXPORT.pkg
+    folder = mktempdir()
+    link = joinpath(folder, "latest.jsonl")
+    symlink(joinpath("reports", "first.jsonl"), link)
+    ArchCheck.gate(pkg; report_path = link, io = devnull, checks)
+    @test islink(link)
+    linked_report = joinpath(folder, "reports", "first.jsonl")
+    record = JSON.parse(readline(linked_report))
+    @test record["symbol"] == "vanished"
+
+    ArchCheck.gate(pkg; report_path = "/dev/null", io = devnull, checks)
+    @test !isfile("/dev/null")
+end
+
 @testset "a docstring written in another module documents the owner's function" begin
     ctx = case_context(DOC_ELSEWHERE)
     found = ArchCheck.run(DeclaredExtensions(), ctx)
@@ -430,4 +446,66 @@ end
         (:Entry, "Aa.Util", 1),
         (:Entry, "Aa.Util.aa_only", 2),
     ])
+end
+
+@testset "VisibilityWidening flags re-exports and const aliases that widen an owner's visibility" begin
+    widened_pkg = load_package("WidenedVis", """
+    include("owner/Owner.jl")
+    using .Owner: pub_fn, exp_fn
+    export pub_fn, exp_fn
+    include("sibling/Sibling.jl")
+    """, [
+        "owner/Owner.jl" => """
+        module Owner
+        export exp_fn, BoxInt, MAX
+        public pub_fn, Box, @pub_macro
+        struct Box{T}
+            x::T
+        end
+        const BoxInt = Box{Int}
+        const MAX = 8
+        const SECRET = 8
+        exp_fn() = 1
+        pub_fn() = 2
+        priv_fn() = 3
+        macro pub_macro() end
+        end
+        """,
+        "sibling/Sibling.jl" => """
+        module Sibling
+        using ..Owner: pub_fn, priv_fn, exp_fn, BoxInt, SECRET, @pub_macro
+        export pub_fn, SECRET, @pub_macro
+        public priv_fn
+        const aliased_pub = pub_fn
+        const aliased_exp = exp_fn
+        const aliased_box = BoxInt
+        const SelfAlias = Sibling
+        export aliased_pub, aliased_exp, aliased_box, SelfAlias
+        end
+        """,
+    ])
+    ctx = case_context(widened_pkg)
+    widening_row(finding) = (finding.mod, finding.symbol, ev(finding, :owner),
+                             ev(finding, :owner_visibility), ev(finding, :visibility))
+    non_strict = ArchCheck.run(VisibilityWidening(), ctx)
+    ns_rows = sort!([widening_row(finding) for finding in non_strict])
+    @test ns_rows == [
+        (:Sibling, "@pub_macro", "Owner", "public", "exported"),
+        (:Sibling, "SECRET", "Owner", "internal", "exported"),
+        (:Sibling, "aliased_pub", "Owner", "public", "exported"),
+        (:Sibling, "priv_fn", "Owner", "internal", "public"),
+        (:Sibling, "pub_fn", "Owner", "public", "exported"),
+    ]
+    macro_hit = only(finding for finding in non_strict if finding.symbol == "@pub_macro")
+    @test macro_hit.line == 3
+    strict_found = ArchCheck.run(VisibilityWidening(strict = true), ctx)
+    s_rows = sort!([widening_row(finding) for finding in strict_found])
+    @test s_rows == [
+        (:Sibling, "@pub_macro", "Owner", "public", "exported"),
+        (:Sibling, "SECRET", "Owner", "internal", "exported"),
+        (:Sibling, "aliased_pub", "Owner", "public", "exported"),
+        (:Sibling, "priv_fn", "Owner", "internal", "public"),
+        (:Sibling, "pub_fn", "Owner", "public", "exported"),
+        (:WidenedVis, "pub_fn", "Owner", "public", "exported"),
+    ]
 end
