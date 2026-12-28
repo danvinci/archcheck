@@ -72,6 +72,7 @@ include("checks_named_tuple_fields.jl")
 include("checks_sentinel_returns.jl")
 include("checks_cartesian_breaks.jl")
 include("checks_catch_blocks.jl")
+include("checks_file_writes.jl")
 include("checks_mutable_structs.jl")
 include("checks_mutable_globals.jl")
 include("checks_split_records.jl")
@@ -82,7 +83,7 @@ include("gate.jl")
 export Finding, emit_jsonl, print_findings, print_architecture, render_evidence
 export Check, Context
 export Corpus, ModuleBackEdges, ModuleCycles, OwnerUniqueness, ModulePiracy
-export FileBackEdges, FileSinkable, Sinkable, TupleReturns, TupleIterations, DeadCode, BlanketExports, StaleExports
+export FileBackEdges, FileSinkable, Sinkable, TupleReturns, TupleIterations, DeadCode, BlanketExports, StaleExports, VisibilityWidening
 export ReachesInternal, DeclaredModules, DeclaredExtensions, ImportedNames
 export ForeignFields, BoxedCaptures, UnusedBindings, AbstractFields, TypeBranches, StorageOverloads, ExpressionClones
 export OneProducer, CacheKeys, CachedCalls, DerivedReaders
@@ -95,7 +96,7 @@ export NamedTupleFields, SentinelReturns, ConstantKeyNamedTuples, DynamicNamedTu
 export WrittenAny, StringPayloads
 export OwnTypeMethods, ImportAllowlist, TakerAllowlist, HolderAllowlist
 export UndefinedGlobals, PairwiseConcat, LiteralTableClones, CartesianBreaks, SplitRecords
-export CatchBlocks, MutableStructs, MutableGlobals
+export CatchBlocks, FileWrites, MutableStructs, MutableGlobals
 export Derived, PriorRun
 export SourceIndex, FileNode, FileScan, MethodSite, CallSite, MethodGraph
 export Observation

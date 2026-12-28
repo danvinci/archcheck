@@ -74,6 +74,7 @@ function exercise()
     cartesian_stop(3)
     swallow_error(1)
     counter = MutableCounter(1)
+    direct_dump("")
     counter.count + mutable_tally
     0
 end

@@ -21,6 +21,7 @@ const PLANTED = Set{Tuple{String,String,String}}([
     ("constant_key_named_tuple", "src/shape/plants.jl", "constant_key_record"),
     ("cycle", "", ""),
     ("dead_code", "src/shape/plants.jl", "never_called"),
+    ("direct_file_write", "src/shape/plants.jl", "direct_dump"),
     ("duplicate_owner", "", "twin_name"),
     ("dynamic_named_tuple", "src/shape/plants.jl", "dynamic_record"),
     ("expression_clone", "src/shape/clones.jl", "clone_left"),
@@ -106,6 +107,7 @@ const PLANTED = Set{Tuple{String,String,String}}([
     ("unused_argument", "src/shape/sinks.jl", "sink_c:brick"),
     ("unreached_method", "src/shape/plants.jl", "never_called"),
     ("unread_wait", "src/shape/joins.jl", "drops"),
+    ("visibility_widening", "src/shape/Shape.jl", "helper"),
     ("written_any", "src/shape/plants.jl", "open_any"),
 ])
 

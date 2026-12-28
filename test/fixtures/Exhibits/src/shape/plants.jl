@@ -262,3 +262,9 @@ end
 
 # mutable_global: non-const module binding
 mutable_tally = 0
+
+# direct_file_write: writes a filesystem path directly outside a staging wrapper
+function direct_dump(path::String)
+    isempty(path) && return 0
+    write(path, "x")
+end

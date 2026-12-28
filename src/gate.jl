@@ -31,6 +31,39 @@ function gate(pkg::Module;
     run_gate(pkg, source, directories, report, io, listed, promoted, workload, entries, derived)
 end
 
+# The file a report at `path` lands in: `path` itself, or where its symlinks point, existing or not
+function report_target(path::String)
+    is_live_link = islink(path) && ispath(path)
+    is_live_link && return realpath(path)
+    target = abspath(path)
+    # unbounded: `ispath` above throws on a link cycle, so this dangling chain ends
+    while islink(target)
+        linked = readlink(target)
+        target = joinpath(dirname(target), linked)
+    end
+    target
+end
+
+# Writes the JSONL report beside its target and renames it into place, keeping symlinks and mode
+function write_report(report_path::String, findings::Vector{Finding}, severity::Dict{Symbol,Symbol})
+    # A device or pipe takes the bytes itself, since a rename would replace it
+    if ispath(report_path) && !isfile(report_path)
+        open(handle -> emit_jsonl(handle, findings, severity), report_path, "w")
+        return nothing
+    end
+    target = report_target(report_path)
+    mode = isfile(target) ? filemode(target) & 0o777 : 0o644
+    folder = dirname(target)
+    mkpath(folder)
+    mktemp(folder) do staging, handle
+        emit_jsonl(handle, findings, severity)
+        close(handle)
+        chmod(staging, mode)
+        Base.rename(staging, target)
+    end
+    nothing
+end
+
 # Inferred once at these types, whatever keywords a caller passed: the keyword method above only narrows them.
 Base.@nospecializeinfer function run_gate(pkg::Module, src::String, entry_dirs::Vector{String}, report_path::String,
                                          @nospecialize(io::IO), checks::Vector{Check}, error_kinds::Vector{Symbol},
@@ -59,13 +92,12 @@ Base.@nospecializeinfer function run_gate(pkg::Module, src::String, entry_dirs::
     observed_findings = Base.invokelatest(run_checks, ctx, observing)::Vector{Finding}
     append!(findings, observed_findings)
 
-    mkpath(dirname(report_path))
     previous = previous_fingerprints(report_path)
     current = Set(fingerprint(f) for f in findings)
     new = new_findings(findings, previous)
     fixed = isnothing(previous) ? 0 : length(setdiff(previous, current))
     print_architecture(io, findings, new, fixed, ctx.index.rank, severity)
-    open(handle -> emit_jsonl(handle, findings, severity), report_path, "w")
+    write_report(report_path, findings, severity)
 
     errors = filter(f -> severity[f.kind] === :error, findings)
     if !isempty(errors)

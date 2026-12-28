@@ -4,6 +4,8 @@ module Shape
 
 import ..Low
 import ..Low: _secret
+# visibility_widening: Low declares helper public, and Shape re-exports it
+using ..Low: helper
 # implicit_import: `shuffle` below comes in through this bare using alone
 using Random
 import JSON
@@ -18,7 +20,7 @@ include("derived.jl")
 include("joins.jl")
 include("workload.jl")
 
-export exercise, twin_name, sentinel_miss
+export exercise, helper, twin_name, sentinel_miss
 # stale_export: the name is exported and has no definition
 export never_defined
 

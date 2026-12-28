@@ -61,19 +61,21 @@ function exhibit_derived()
 end
 
 # The exhibits keep their modules apart, so the module rules run strict there.
-const STRICT_RULES = (ModuleBackEdges, ModuleCycles, OwnerUniqueness, ModulePiracy)
+const STRICT_RULES = (ModuleBackEdges, ModuleCycles, OwnerUniqueness, ModulePiracy, VisibilityWidening)
 
 function exhibit_checks()
     active = Check[]
     for check in ArchCheck.CHECKS
         is_strict_rule = any(rule -> check isa rule, STRICT_RULES)
-        is_strict_rule || push!(active, check)
+        is_replaced = is_strict_rule || check isa ForeignFields
+        is_replaced || push!(active, check)
     end
     for rule in STRICT_RULES
         push!(active, rule(strict = true))
     end
+    push!(active, ForeignFields(dirs = ["scripts"]))
     allowed = (("src/shape/plants.jl", :allowed_call),)
-    allowlist = CallerAllowlist((:guarded,), allowed)
+    allowlist = CallerAllowlist((:guarded, Core.getfield), allowed; dirs = ["scripts"])
     push!(active, allowlist)
     push!(active, UnreadWaits())
     push!(active, Independent(:Low, :Shape))
@@ -94,6 +96,7 @@ function exhibit_checks()
     push!(active, NamedTupleFields())
     push!(active, SentinelReturns())
     push!(active, CatchBlocks())
+    push!(active, FileWrites(stagers = (:staged_write,), dirs = ["scripts"]))
     push!(active, MutableStructs())
     push!(active, MutableGlobals())
     push!(active, DynamicNamedTuples())
@@ -198,8 +201,8 @@ end
 
 # The internals ArchCheck reads on purpose: Base's reflection, loading and parser, Core's method types, inference and
 # its inlining record, recorded docstrings, and the exhibit modules whose planted internals the gate names.
-const READ_INTERNALS = (Base, Core, Base.Compiler, Base.IRShow, Base.Docs, Exhibits, Exhibits.Low, Exhibits.Shape,
-                        Exhibits.Contracts)
+const READ_INTERNALS = (Base, Base.Filesystem => (:open,), Core, Base.Compiler, Base.IRShow, Base.Docs,
+                        Exhibits, Exhibits.Low, Exhibits.Shape, Exhibits.Contracts)
 
 # A type or callable the scan reads off the analysed code can be any value, so the structs holding one stay open
 const OPEN_TYPE_FIELDS = (
@@ -251,6 +254,7 @@ function static_checks()
     push!(active, NamedTupleFields())
     push!(active, SentinelReturns(allowed = (("src/workload.jl", :PriorRun),)))
     push!(active, CatchBlocks(allowed = ARCHCHECK_CATCHES))
+    push!(active, FileWrites(allowed = (("src/gate.jl", :write_report),), exempt_dirs = ("src/precompile.jl",)))
     push!(active, MutableStructs(allowed = ARCHCHECK_MUTABLES))
     push!(active, MutableGlobals())
     push!(active, DynamicNamedTuples())
