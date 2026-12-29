@@ -200,6 +200,34 @@ const CALL_FACTS = load_package("CallFacts", """
         y = dest(x); dest(1, 2)
         y
     end
+    # Pure at `Int8`; at the declared `Any` more constructors match than inference records
+    struct Grade
+        level::Int
+    end
+    Grade(x::Int8) = Grade(Int(x))
+    Grade(x::Int16) = Grade(Int(x))
+    Grade(x::Int32) = Grade(Int(x))
+    function regrades(x)
+        Grade(x)
+        x
+    end
+    function spread_regrades(xs)
+        Grade(xs...)
+        xs
+    end
+    # Partially-constant callable struct: infers as PartialStruct and leaves NoCallInfo at declared Any
+    struct PartialCaller
+        fixed::Int
+        open::Any
+    end
+    (c::PartialCaller)(x::Int8) = c.fixed + Int(x)
+    (c::PartialCaller)(x::Int16) = c.fixed + Int(x)
+    (c::PartialCaller)(x::Int32) = c.fixed + Int(x)
+    (c::PartialCaller)(x::Int64) = c.fixed + Int(x)
+    function calls_partial(t, x)
+        PartialCaller(1, t)(x)
+        x
+    end
     """)
 
 function call_facts_context()
@@ -219,11 +247,14 @@ function call_facts_context()
         (pkg.short_spread, Tuple{Tuple{Int}}),
         (pkg.beside, Tuple{Any}),
         (pkg.read_as, Tuple{Any}),
+        (pkg.regrades, Tuple{Int8}),
+        (pkg.spread_regrades, Tuple{Tuple{Int8}}),
+        (pkg.calls_partial, Tuple{Any,Int8}),
     )
     case_context(CALL_FACTS; entries = rows)
 end
 
-# The walk pops entries last first, so one order reaches `compares` at `Int` before its declared signature.
+# Entries that reach one method at two types, and one that reaches a method narrower than another entry names it
 const ENTRY_ORDER = load_package("EntryOrder", """
     same(a, b) = a === b
     function compares(x)
@@ -231,6 +262,13 @@ const ENTRY_ORDER = load_package("EntryOrder", """
         x
     end
     reaches_compare(y::Int) = compares(y)
+    twice(x) = x + x
+    function doubles(x::Union{Int32,Int64})
+        twice(x)
+        x
+    end
+    label(x::String) = x
+    labels(x::Union{Int32,Int64}) = label(x)
     """)
 
 const CALL_FACTS_CONTEXT = call_facts_context()
@@ -605,15 +643,23 @@ end
     @test rows == [(:dropped_value, "abstract_drops", "Bool"), (:dropped_value, "drops", "Bool")]
 end
 
-@testset "the order of the entries does not change the findings" begin
+@testset "the order of the entries changes neither the findings nor their evidence" begin
     pkg = ENTRY_ORDER.pkg
-    entries = [(pkg.compares, Tuple{Any}), (pkg.reaches_compare, Tuple{Int})]
+    entries = [
+        (pkg.compares, Tuple{Any}),
+        (pkg.reaches_compare, Tuple{Int}),
+        (pkg.doubles, Tuple{Int32}),
+        (pkg.doubles, Tuple{Int64}),
+        (pkg.labels, Tuple{Int32}),
+        (pkg.labels, Tuple{Int64}),
+    ]
     forward_context = case_context(ENTRY_ORDER; entries)
     backward_context = case_context(ENTRY_ORDER; entries = reverse(entries))
     forward = ArchCheck.run(InferredCalls(), forward_context)
     backward = ArchCheck.run(InferredCalls(), backward_context)
-    @test evidence_rows(forward, :returns) == [(:dropped_value, "compares", "Bool")]
-    @test evidence_rows(backward, :returns) == evidence_rows(forward, :returns)
+    found = [(finding.kind, finding.symbol) for finding in forward]
+    @test found == [(:dropped_value, "compares"), (:dropped_value, "doubles"), (:failing_call, "labels")]
+    @test [finding.evidence for finding in backward] == [finding.evidence for finding in forward]
 end
 
 # A default argument lowers to a call of the full method. At an empty parameter that signature is `Union{}`.

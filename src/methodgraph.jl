@@ -19,7 +19,7 @@ struct CallFact
     is_consistent::Bool     # equal arguments give an equal result
     is_generated::Bool      # a method the call matches is `@generated`
     is_value::Bool          # returns, and returns a value other than `nothing`
-    returns::String         # the inferred return type at the first instance walked; empty unless it drops a pure value
+    returns::String         # the least printed return type across walked instances; empty unless it drops a pure value
 end
 
 """Calls between methods. An edge joins a caller to a method a call can land on: the one inference resolved, or, for
@@ -54,32 +54,34 @@ end
 pair. Only methods `modules` define expand; `defined` lists them, and `values` names an unknown callee's functions."""
 function method_graph(@nospecialize(entries), modules, values, defined)
     landings = CallLandings(modules, values, defined)
-    previous = walk_methods(entries, landings)
+    instances = entry_instances(entries)
+    previous = walk_methods(instances, landings)
     # unbounded: inference reads a callee it already holds more precisely than one it meets mid-walk, so a walk can
     # land calls differently from the last; each walk only fills inference's cache, and a walk over a full one repeats.
     while true
-        current = walk_methods(entries, landings)
+        current = walk_methods(instances, landings)
         current.edges == previous.edges && return current
         previous = current
     end
 end
 
-function walk_methods(@nospecialize(entries), landings::CallLandings)
+# The first instance a walk meets decides what later ones add, so entries walk in the order of their printed signatures
+function entry_instances(@nospecialize(entries))
+    instances = Core.MethodInstance[entry_instance(entry) for entry in entries]
+    signatures = String[type_text(instance.specTypes) for instance in instances]
+    instances[sortperm(signatures)]
+end
+
+function walk_methods(instances::Vector{Core.MethodInstance}, landings::CallLandings)
     edges = Dict{Method,Set{Method}}()
     typed = Dict{Method,Vector{Core.CodeInfo}}()
-    pending = Core.MethodInstance[]
+    pending = copy(instances)
     walked = Dict{Method,Any}()   # method -> the signature its walks cover
     # A walk only widens what it covers, so a specialization met once stays covered.
     met = Base.IdSet{Core.MethodInstance}()
     recorded = Tuple{Core.MethodInstance,Vector{CallFact}}[]
     callees = IdDict{Core.MethodInstance,Vector{Core.MethodInstance}}()
     caused = IdDict{Core.MethodInstance,Core.MethodInstance}()
-    entry_instances = Core.MethodInstance[]
-    for entry in entries
-        instance = entry_instance(entry)
-        push!(pending, instance)
-        push!(entry_instances, instance)
-    end
     # A resolved call is an edge on the inference frame, including one the optimized code drops.
     interp = inference_interpreter()
     while !isempty(pending)
@@ -95,7 +97,7 @@ function walk_methods(@nospecialize(entries), landings::CallLandings)
         push!(recorded, (instance, expansion.facts))
         callees[instance] = expansion.targets
     end
-    calls = merge_reached_calls(entry_instances, recorded, caused, callees)
+    calls = merge_reached_calls(instances, recorded, caused, callees)
     merge_declared_calls!(calls, walked, interp)
     MethodGraph(edges, calls, typed)
 end
@@ -424,30 +426,24 @@ function named_callee(code, @nospecialize(statement))
     (name, :call)
 end
 
+# The type inference holds for an operand; a constant type gives its `Type{T}`, which names the type a call constructs
 function held_type(code, arg::Core.SSAValue)
     types = code.ssavaluetypes
     types isa Vector || return nothing
-    unwrap_held(types[arg.id])
+    widened_lattice_type(types[arg.id])
 end
 
 function held_type(code, arg::Core.SlotNumber)
-    unwrap_held(code.slottypes[arg.id])
+    widened_lattice_type(code.slottypes[arg.id])
 end
 
 function held_type(_code, arg::GlobalRef)
-    isdefined(arg.mod, arg.name) || return nothing
+    isdefined(arg.mod, arg.name) && isconst(arg.mod, arg.name) || return nothing
     value = getfield(arg.mod, arg.name)
-    value isa Function || return nothing
-    typeof(value)
+    Core.Typeof(value)
 end
 
 held_type(_code, @nospecialize(::Any)) = nothing
-
-unwrap_held(held::Core.Const) = typeof(held.val)
-function unwrap_held(@nospecialize(held))
-    held isa Type || return nothing
-    held
-end
 
 function is_builtin_type(@nospecialize(held))
     held isa DataType || return false
@@ -573,7 +569,9 @@ end
 
 function merged_fact(known::CallFact, fact::CallFact)
     is_failing = known.is_failing && fact.is_failing
-    failing = is_failing ? known.failing : ""
+    failing = is_failing ? min(known.failing, fact.failing) : ""
+    is_value = known.is_value && fact.is_value
+    returns = is_value ? min(known.returns, fact.returns) : ""
     CallFact(known.file, known.line, known.callee, known.via,
              known.is_used || fact.is_used,
              is_failing, failing,
@@ -584,8 +582,7 @@ function merged_fact(known::CallFact, fact::CallFact)
              known.is_nothrow && fact.is_nothrow,
              known.is_consistent && fact.is_consistent,
              known.is_generated || fact.is_generated,
-             known.is_value && fact.is_value,
-             known.returns)
+             is_value, returns)
 end
 
 """A call fact's effect bits as inference prints them: `+` holds, `!` fails, for consistent, effect-free, nothrow and

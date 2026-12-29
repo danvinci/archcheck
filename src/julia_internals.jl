@@ -160,9 +160,15 @@ end
 # Whether an instance is the one Julia compiles for its own signature, rather than one only inference reads
 is_compileable_instance(instance::Core.MethodInstance) = compiled_signature(instance) === instance.specTypes
 
-"""Whether a statement's inferred type is a box, past a constant and inference's mark of limited accuracy:
-`Core.Compiler.ignorelimited` drops the mark and `widenconst` the constant"""
-is_box_type(@nospecialize(inferred)) = Core.Compiler.widenconst(Core.Compiler.ignorelimited(inferred)) === Core.Box
+# The widened type of a compiler lattice element, dropping `Const`, `PartialStruct` and `LimitedAccuracy`
+function widened_lattice_type(@nospecialize(held))
+    isnothing(held) && return nothing
+    widened = Core.Compiler.widenconst(Core.Compiler.ignorelimited(held))
+    widened isa Type ? widened : nothing
+end
+
+# Whether a statement's inferred type is a box, past a constant and inference's mark of limited accuracy
+is_box_type(@nospecialize(inferred)) = widened_lattice_type(inferred) === Core.Box
 
 """Every method the current world matches for `signature`, however many there are. `Base._methods_by_ftype` lists
 them at `Base.get_world_counter`, and a negative limit asks for every match."""
