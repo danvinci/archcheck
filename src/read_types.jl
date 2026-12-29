@@ -127,7 +127,7 @@ struct UndeclaredRead
     receiver::String            # the receiver expression as written
 end
 
-# A method declared a return type that names no package struct, concrete or open
+# Every matching method declared a return type that names no package struct, concrete or open
 struct NoStructReturn end
 
 # A type a binding's computation returned
@@ -202,7 +202,7 @@ const ScopeTypes = IdDict{TypeKey,Union{Type,Deferred}}
 const InferredTypes = IdDict{Tuple{Any,Any},Union{Nothing,DataType}}
 
 # What declared-return lookup found for each package (callee, signature) a run asked about; keyed by identity
-const DeclaredResult = Union{Nothing,Type,UndeclaredCall}
+const DeclaredResult = Union{Nothing,Type,NoStructReturn,UndeclaredCall}
 const DeclaredTypes = IdDict{Tuple{Any,Any},DeclaredResult}
 
 # One run's iterate steps, keyed by signature; identity on Any keeps each signature as itself
@@ -214,7 +214,6 @@ const NO_LABEL = Symbol("")
 # One `break` or `continue` whose target is still being walked
 struct PendingJump{S}
     label::Symbol                    # the loop or block it names; NO_LABEL for the innermost one
-    is_break::Bool                   # a `break` leaves its target; a `continue` starts the loop's next turn
     scope::S                         # the bindings where the jump is written
 end
 
@@ -246,7 +245,7 @@ function held_answer(table::Lockable, @nospecialize(key))
 end
 
 # The answer `table` keeps for `key`: `found`, or the one another task stored first
-kept_answer!(table::Lockable, @nospecialize(key), found) = @lock table get!(table[], key, found)
+kept_answer!(table::Lockable, @nospecialize(key), @nospecialize(found)) = @lock table get!(table[], key, found)
 
 # The key an identifier's binding is typed under: its local's declaring identifier, or its name when it is free
 function type_key(state, node)::TypeKey
@@ -575,7 +574,29 @@ function declared_type_ref(code::Vector{Any})
     has_return ? found : nothing
 end
 
-# Resolve a constant module-bound binding or type literal in lowered `code`, following SSA references and module getproperty
+# A value lowering writes into a call as itself: a type, an integer, or the names of a named tuple
+const LoweredLiteral = Union{Type,Integer,Tuple{Vararg{Symbol}}}
+
+# Whether lowered code applies a type to parameters: `Core.apply_type(head, parameters...)`
+function is_type_application(@nospecialize(expr))
+    expr isa Expr && expr.head === :call || return false
+    length(expr.args) >= 2 && is_global_ref(expr.args[1], Core, :apply_type)
+end
+
+# The type an application names; nothing when its head or a parameter is no constant, or Julia rejects the application
+function applied_constant(code::Vector{Any}, application::Expr, depth::Int)
+    head = lowered_constant(code, application.args[2], depth)
+    head isa Type || return nothing
+    parameters = Any[]
+    for argument in application.args[3:end]
+        parameter = lowered_constant(code, argument, depth)
+        isnothing(parameter) && return nothing
+        push!(parameters, parameter)
+    end
+    apply_parameters(head, parameters)
+end
+
+# The constant an operand of lowered `code` names: a constant binding, a literal, a module's member or an applied type
 function lowered_constant(code::Vector{Any}, @nospecialize(expr), depth::Int)
     depth > 16 && return nothing
     if expr isa Core.SSAValue
@@ -588,7 +609,8 @@ function lowered_constant(code::Vector{Any}, @nospecialize(expr), depth::Int)
         return is_bound ? getfield(expr.mod, expr.name) : nothing
     end
     expr isa QuoteNode && return expr.value
-    expr isa Type && return expr
+    expr isa LoweredLiteral && return expr
+    is_type_application(expr) && return applied_constant(code, expr, depth + 1)
     expr isa Expr && expr.head === :call || return nothing
     args = expr.args
     length(args) == 3 || return nothing
@@ -601,23 +623,19 @@ function lowered_constant(code::Vector{Any}, @nospecialize(expr), depth::Int)
     is_const_field ? getfield(obj, name) : nothing
 end
 
-# The declared type `type_ref` names: a constant type, or the head of `Core.apply_type(Head, ...)`
+# The declared type `type_ref` names, or its head alone where a parameter is the method's own type variable
 function declared_return_type(code::Vector{Any}, @nospecialize(type_ref))
-    target = type_ref
-    if target isa Core.SSAValue
-        idx = target.id
+    written = type_ref
+    if type_ref isa Core.SSAValue
+        idx = type_ref.id
         (idx >= 1 && idx <= length(code)) || return nothing
-        target = code[idx]
+        written = code[idx]
     end
-    if target isa Expr && target.head === :call
-        args = target.args
-        if length(args) >= 2 && is_global_ref(args[1], Core, :apply_type)
-            head = lowered_constant(code, args[2], 0)
-            return head isa Type ? head : nothing
-        end
+    declared = lowered_constant(code, written, 0)
+    if isnothing(declared) && is_type_application(written)
+        declared = lowered_constant(code, written.args[2], 0)
     end
-    resolved_const = lowered_constant(code, target, 0)
-    resolved_const isa Type ? resolved_const : nothing
+    declared isa Type ? declared : nothing
 end
 
 # Lowered code of `method`, reading its keyword body function directly when the method declares keywords
@@ -704,6 +722,14 @@ function package_matching_methods(@nospecialize(fn), @nospecialize(positional_si
     kept
 end
 
+# The type two declared returns share: the same type, or the package struct they apply to different parameters
+function agreed_return(@nospecialize(first_declared), @nospecialize(next_declared), project::Set{Module})
+    first_declared === next_declared && return first_declared
+    head = type_head(first_declared)
+    head === type_head(next_declared) || return nothing
+    package_struct_type(head, project)
+end
+
 # Declared return over every method matching `(fn, positional_sig, require_kw)` for a package callable
 Base.@nospecializeinfer function compute_declared_result(
     @nospecialize(fn),
@@ -717,24 +743,29 @@ Base.@nospecializeinfer function compute_declared_result(
     undeclared = Method[]
     agreed = nothing
     all_agreed = true
+    all_no_struct = true
     for method in matches
         outcome = resolve_method_return(method, fn, project, true)
         if isnothing(outcome)
             push!(undeclared, method)
             all_agreed = false
+            all_no_struct = false
         elseif outcome isa NoStructReturn
             all_agreed = false
-        elseif isnothing(agreed)
-            agreed = outcome
-        elseif agreed !== outcome
-            all_agreed = false
+        else
+            all_no_struct = false
+            if all_agreed
+                agreed = isnothing(agreed) ? outcome : agreed_return(agreed, outcome, project)
+                all_agreed = !isnothing(agreed)
+            end
         end
     end
     if !isempty(undeclared)
         label = callee_label(fn, owner)
         return UndeclaredCall(label, undeclared)
     end
-    all_agreed && !isnothing(agreed) ? agreed : nothing
+    all_no_struct && return NoStructReturn()
+    all_agreed ? agreed : nothing
 end
 
 # Cached declared-return lookup for a package callable
@@ -863,10 +894,12 @@ function declared_result(state, scope, @nospecialize(fn), owner::Module, operand
     positional_sig = Tuple{collected.positional...}
     found = known_declared_result(state, fn, owner, positional_sig, has_kw)
     isnothing(found) && return collected.undeclared
+    # A declared non-struct return on every matching method drops an operand's undeclared call
+    found isa NoStructReturn && return nothing
     (found isa Type && !isempty(collected.mixed)) || return found
     widened_sig = Tuple{collected.widened...}
-    fixed = known_declared_result(state, fn, owner, widened_sig, has_kw)
-    fixed isa Type ? found : merged_outcome(found, collected.mixed)
+    widened = known_declared_result(state, fn, owner, widened_sig, has_kw)
+    widened === found ? found : merged_outcome(found, collected.mixed)
 end
 
 # The identifier a dotted path starts at: `a` in `a.b.c`

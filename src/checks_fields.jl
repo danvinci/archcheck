@@ -334,13 +334,12 @@ function walk_loop!(visitor, scope, node, label::Symbol)
     join_branch_scopes!(scope, arms)
 end
 
-# A `@label` block ends at its body's end or at a jump naming it; an unnamed one also ends at a plain `break`
+# A `@label` block ends at its body's end or at a `break` that targets it; Julia rejects a `continue` that would
 function walk_labelled_block!(visitor, scope, block, label::Symbol)
     jumps = walk_state(visitor).jumps
     walked_from = length(jumps)
     walk_typed_scope!(visitor, scope, block)
-    is_named = label !== NO_LABEL
-    taken = take_jumps!(jump -> jump.label === label && (jump.is_break || is_named), jumps, walked_from)
+    taken = take_jumps!(jump -> jump.label === label, jumps, walked_from)
     isempty(taken) && return
     arms = ScopeTypes[jump.scope for jump in taken]
     end_scope = copy(scope)
@@ -372,8 +371,7 @@ function walk_jump!(visitor, scope, node)
     children = child_nodes(node)
     written = child_count(children) == 0 ? nothing : node_symbol(first(children))
     label = (isnothing(written) || written === :_) ? NO_LABEL : written
-    is_break = JS.kind(node) == K"break"
-    jump = PendingJump(label, is_break, copy(scope))
+    jump = PendingJump(label, copy(scope))
     push!(walk_state(visitor).jumps, jump)
     nothing
 end

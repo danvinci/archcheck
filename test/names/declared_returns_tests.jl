@@ -55,6 +55,11 @@ using .Hi
     mixed_span(x::Float64) = Span(0.0, x)
     body_assert_only(x) = Span(0.0, Float64(x))::Span
     wrapper_undeclared(x) = Wrapper(Span(0.0, Float64(x)))
+    maybe_span(x)::Union{Nothing,Span} = x > 0 ? Span(0.0, Float64(x)) : nothing
+    span_list(x)::Vector{Span} = [Span(0.0, Float64(x))]
+    span_box(x)::Box{Span} = Box(Span(0.0, Float64(x)), 1)
+    sized_box(x::Int)::Box{Int} = Box(x, 1)
+    sized_box(x::Float64)::Box{Float64} = Box(x, 1)
     end
     """,
     "hi/Hi.jl" => """
@@ -118,6 +123,40 @@ using .Hi
     function from_outside(spans::Vector{Low.Span})
         first(spans).hi
     end
+
+    # Applied declared returns: an element, a field held at the parameter, and one struct at two applications
+    from_list(x) = Low.span_list(x)[1].hi
+    from_applied(x) = Low.span_box(x).value.hi
+    from_two_applications(x) = Low.sized_box(x).tag
+
+    # A call that declares its return stands for itself, whatever its operand's call leaves undeclared
+    from_open_operand(x) = Low.open_face(Low.undeclared_span(x)).at
+    from_union_operand(x) = Low.maybe_span(Low.undeclared_span(x)).hi
+
+    # Disagreeing declared returns or a widened local parametric return still report an undeclared operand
+    struct LocalItem
+        hi::Float64   # local mark
+    end
+    struct LocalBox{T}
+        value::T      # wrapped value
+    end
+    pick_item(xs::Vector{LocalItem})::LocalItem = first(xs)
+    pick_item(xs::Vector{Low.Span})::Low.Span = first(xs)
+    wrap_local(x::Int)::LocalBox{Int} = LocalBox(x)
+    wrap_local(x::Low.Span)::LocalBox{Low.Span} = LocalBox(x)
+    from_disagree_direct(x) = pick_item(Low.list_spans(x)).hi
+    function from_disagree_mixed(flag, ys::Vector{LocalItem})
+        if flag
+            ys = Low.list_spans(1)
+        end
+        pick_item(ys).hi
+    end
+    function from_widened_param(flag, item::Int)
+        if flag
+            item = Low.undeclared_span(1)
+        end
+        wrap_local(item).value.hi
+    end
     end
     """,
 ])
@@ -165,8 +204,13 @@ end
         ("Low.Span.hi", 16),
         ("Low.Span.hi", 17),
         ("Low.Box.value", 18),
+        ("Low.Span.hi", 19),
         ("Low.Span.hi", 26),
         ("Low.Span.hi", 59),
+        ("Low.Span.hi", 63),
+        ("Low.Box.value", 64),
+        ("Low.Span.hi", 64),
+        ("Low.Box.tag", 65),
     ])
     @test lines == expected
 end
@@ -194,6 +238,10 @@ end
         ("src/hi/Hi.jl", 44, "Low.list_spans", "src/low/Low.jl", list_line),
         ("src/hi/Hi.jl", 50, "Low.pair_spans", "src/low/Low.jl", pair_line),
         ("src/hi/Hi.jl", 54, "Low.list_spans", "src/low/Low.jl", list_line),
+        ("src/hi/Hi.jl", 82, "Low.list_spans", "src/low/Low.jl", list_line),
+        ("src/hi/Hi.jl", 87, "Low.list_spans", "src/low/Low.jl", list_line),
+        ("src/hi/Hi.jl", 93, "Low.undeclared_span", "src/low/Low.jl", undecl_line),
+        ("src/hi/Hi.jl", 93, "Low.undeclared_span", "src/low/Low.jl", undecl_line),
     ])
     @test rows == expected
     @test all(finding -> finding.kind === :undeclared_return, found)
