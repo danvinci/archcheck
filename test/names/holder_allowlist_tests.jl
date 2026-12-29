@@ -48,6 +48,32 @@ include("Kept.jl")
     """,
 ])
 
+const PHANTOM_HOLDERS = load_package("PhantomHolders", """
+abstract type Surface end
+struct Patch <: Surface end
+struct Phantom{T<:Patch}
+    n::Int   # count
+end
+abstract type Shelf{T<:Patch} end
+struct Stored{T<:Patch}
+    items::Vector{T}   # a field that mentions the parameter
+end
+struct Holder
+    phantom::Phantom          # as declared, so no value is typed by the parameter
+    applied::Phantom{Patch}   # a parameter the field writes
+    stored::Stored            # a field of its struct mentions the parameter
+    shelf::Shelf              # an abstract type declares no field
+end
+""")
+
+@testset "a struct's own type variable that no field mentions holds nothing" begin
+    ctx = case_context(PHANTOM_HOLDERS)
+    check = HolderAllowlist(PHANTOM_HOLDERS.pkg.Surface => ())
+    found = ArchCheck.run(check, ctx)
+    held = sort([finding.symbol for finding in found])
+    @test held == ["Holder.applied", "Holder.shelf", "Holder.stored", "Stored.items"]
+end
+
 @testset "a field holding a listed type belongs to a struct its list allows" begin
     ctx = case_context(HOLDERS)
     package = HOLDERS.pkg

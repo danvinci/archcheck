@@ -99,6 +99,17 @@ union_members(@nospecialize(type)) = Base.uniontypes(type)
 `Base.has_free_typevars` walks the type's parameters for one."""
 has_free_variables(@nospecialize(type)) = Base.has_free_typevars(type)
 
+# A phantom variable is one no field mentions; `fieldcount_noerror` gives nothing for a type that fixes no fields
+function is_phantom_variable(declared::DataType, variable::TypeVar)
+    field_total = Base.fieldcount_noerror(declared)
+    isnothing(field_total) && return false
+    for position in 1:field_total
+        stored = fieldtype(declared, position)
+        Base.has_typevar(stored, variable) && return false
+    end
+    true
+end
+
 """`type` under the where-clauses of `outer` that bind a variable it holds free, outermost first, so it names values
 again. `Base.rewrap_unionall` binds each of `outer`'s variables in turn."""
 under_clauses_of(@nospecialize(type), @nospecialize(outer)) = Base.rewrap_unionall(type, outer)

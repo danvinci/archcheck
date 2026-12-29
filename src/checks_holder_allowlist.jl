@@ -1,6 +1,6 @@
 # Holder allowlist: the struct types whose fields may hold a listed type
 
-"""Configured through `gate(...; checks)` with pairs of a type and the struct types allowed to hold it. A field of a concrete struct the package defines is a finding when its stored type holds the type and the struct is not listed. A stored type holds it when it is the type, a subtype or an instance of it, a type variable bounded by one, a union with such a member, a Vararg of one, or a datatype with such a parameter at any depth, so `Vector{T}` and `Dict{Symbol,Vector{T}}` hold `T`. A listed holder stands for every instance of its struct, and a struct is judged once, under its own name. A listed holder with no field holding the type is a stale allowance"""
+"""Configured through `gate(...; checks)` with pairs of a type and the struct types allowed to hold it. A field of a concrete struct the package defines is a finding when its stored type holds the type and the struct is not listed. A stored type holds it when it is the type, a subtype or an instance of it, a type variable bounded by one, a union with such a member, a Vararg of one, or a datatype with such a parameter at any depth, so `Vector{T}` and `Dict{Symbol,Vector{T}}` hold `T`. A struct's own type variable that no field of it mentions holds nothing. A listed holder stands for every instance of its struct, and a struct is judged once, under its own name. A listed holder with no field holding the type is a stale allowance"""
 struct HolderAllowlist <: Check
     allowed::Vector{Pair{Type,Vector{Core.TypeName}}}   # each held type -> the structs whose fields may hold it
     function HolderAllowlist(@nospecialize(pairs::Pair...))
@@ -37,7 +37,15 @@ function holds_type(@nospecialize(stored), @nospecialize(held))
     body = declared_datatype(stored)
     isnothing(body) && return false
     body <: held && return true
-    any(parameter -> holds_type(parameter, held), body.parameters)
+    declared = declared_datatype(body.name.wrapper)::DataType
+    for parameter in body.parameters
+        # A phantom variable the type itself declares types no value the field holds
+        if parameter isa TypeVar && contains_typevar(declared.parameters, parameter)
+            is_phantom_variable(declared, parameter) && continue
+        end
+        holds_type(parameter, held) && return true
+    end
+    false
 end
 
 function unlisted_holder_finding(owner::Symbol, name::Symbol, field::Symbol, @nospecialize(stored), @nospecialize(held),
