@@ -184,6 +184,29 @@ const CACHED_WRITER = load_package("CachedWriter", """
     end
     """)
 
+# Two modules of one name, one of them nested, each hold a function of one name; the root imports the outer one's
+const SAME_NAME_PRODUCERS = load_package("SameNameProducers", """
+    module A
+    make_value(n::Int) = n
+    end
+    module B
+    module A
+    make_value(n::Int) = n + 1
+    end
+    end
+    using .A: make_value
+    mutable struct Owner
+        held::Int
+    end
+    function keep(owner, n)
+        owner.held = make_value(n)
+        owner
+    end
+    imported(n) = make_value(n)
+    qualified(n) = A.make_value(n)
+    nested(n) = B.A.make_value(n)
+    """)
+
 function declared_findings(check, case, derived)
     ArchCheck.run(check, case_context(case; derived))
 end
@@ -294,6 +317,20 @@ end
     open_declared = (Derived(mod.make_value),)
     open_found = declared_findings(CachedCalls(), UNCACHED_CALL, open_declared)
     @test isempty(open_found)
+end
+
+@testset "a call is the producer's when the name it writes binds the producer, however it is qualified" begin
+    mod = SAME_NAME_PRODUCERS.pkg
+    rows = (
+        (producer = mod.A.make_value, callers = ["imported", "qualified"]),
+        (producer = mod.B.A.make_value, callers = ["nested"]),
+    )
+    for row in rows
+        declared = (Derived(row.producer; cache = :held),)
+        found = declared_findings(CachedCalls(), SAME_NAME_PRODUCERS, declared)
+        callers = sort!([finding.symbol for finding in found])
+        @test callers == row.callers
+    end
 end
 
 @testset "the writer method is the one place a stored producer is called" begin

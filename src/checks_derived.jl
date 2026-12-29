@@ -25,11 +25,11 @@ function run(::CacheKeys, @nospecialize(ctx))
     found
 end
 
-function run(::CachedCalls, ctx)
+function run(::CachedCalls, @nospecialize(ctx))
     isempty(ctx.derived) && return Finding[]
     found = Finding[]
     for declared in ctx.derived
-        append_uncached!(found, declared, ctx.index, declared.cache)
+        append_uncached!(found, declared, ctx.index, ctx.root, declared.cache)
     end
     found
 end
@@ -403,9 +403,9 @@ function writes_field(root, cache)
     false
 end
 
-function append_uncached!(_found, _declared, _index, ::Nothing) end
+function append_uncached!(_found, _declared, _index, _root, ::Nothing) end
 
-function append_uncached!(found, declared, index, cache::Symbol)
+function append_uncached!(found, declared, index, root, cache::Symbol)
     forms = index_forms(index)
     writers = Set{Tuple{String,MethodSite}}()
     for placed in forms
@@ -413,22 +413,14 @@ function append_uncached!(found, declared, index, cache::Symbol)
         push!(writers, (placed.file.path, placed.site))
     end
     producer = declared.producer
-    home = module_key(parentmodule(producer))
-    producer_name = nameof(producer)
-    declared_name = string(producer_name)
+    declared_name = string(nameof(producer))
     detail = "the producer is called in a method that does not write the cache"
     for file in index.files
+        home = loaded_module(root, file.mod)
         for (site, calls) in file.scan.callsites
             (file.path, site) in writers && continue
             for call in calls
-                call.callee === producer_name || continue
-                if isempty(call.qualifier)
-                    file.mod === home || continue
-                else
-                    parts = split(call.qualifier, ".")
-                    tail = last(parts)
-                    tail == string(home) || continue
-                end
+                resolve_name(home, call) === producer || continue
                 line = call.line
                 site_text = string(file.path, ":", line)
                 evidence = Pair{Symbol,String}[:derived => declared_name, :site => site_text]
