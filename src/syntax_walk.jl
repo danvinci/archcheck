@@ -56,6 +56,8 @@ function opening_scope(target, depth, site)
     ScanScope(target, Bindings(), depth, 0, site, false, nothing, false)
 end
 
+is_type_form(kind) = kind == K"struct" || kind == K"abstract" || kind == K"primitive"
+
 # A form whose first child declares arguments: a method, a macro, or a closure.
 function is_argument_form(node)
     is_method_form(node) && return true
@@ -550,7 +552,7 @@ function walk_scoped!(scan, node, scope)
         scope_generator!(scan, node, scope)
     elseif kind == K"global" || kind == K"local"
         scope_declaration!(scan, node, scope)
-    elseif kind == K"struct" || kind == K"abstract"
+    elseif is_type_form(kind)
         scope_type!(scan, node, scope)
     elseif kind == K"using" || kind == K"import"
         note_import!(scan, node, scope)

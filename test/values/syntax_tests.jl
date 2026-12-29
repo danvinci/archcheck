@@ -206,6 +206,18 @@ const USED_CASES = [
 
 const USED_SCAN = syntax_scans(USED_READ).scans["UsedRead.jl"]
 
+const PRIMITIVE_READ = load_package("PrimitiveRead", """
+primitive type Token 8 end
+primitive type Tagged{T} <: Unsigned 16 end
+""")
+
+@testset "a primitive type is a type the scan records, with its definition site" begin
+    read_case = syntax_scans(PRIMITIVE_READ)
+    scan = read_case.scans["PrimitiveRead.jl"]
+    @test issetequal(scan.types, [:Token, :Tagged])
+    @test read_case.ctx.sites[(:PrimitiveRead, :Tagged)] == ("src/PrimitiveRead.jl", 3)
+end
+
 @testset "call value is read: $(case.label)" for case in USED_CASES
     got = syntax_used_pairs(USED_SCAN, case.name)
     @test got == case.expected

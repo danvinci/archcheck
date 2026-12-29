@@ -1,8 +1,6 @@
 # Every name one piece of code reads, recorded once at index build by the scoped walk: each bare name as Julia
 # binds it, and each member read through a qualifier with the loaded module that qualifier names.
 
-is_type_form(kind) = kind == K"struct" || kind == K"abstract" || kind == K"primitive"
-
 # The name an identifier names, as Julia binds it: a macro's with its `@`, a string macro's with its suffix.
 # A name an import clause writes names nothing.
 function read_name(node)::Union{Nothing,Symbol}
