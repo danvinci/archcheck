@@ -76,51 +76,48 @@ function MacroReads(root::Module)
     MacroReads(root, expansions, written)
 end
 
-# A macro Base or Core binds; its expansion reads only the names its call writes.
-function is_base_macro(call)
-    name = macro_call_name(call)
-    isnothing(name) && return false
-    isdefined(Base, name) || isdefined(Core, name)
+# Whether the call runs a Base or Core `@`-macro, resolved in `home`, or by bare name when no module is loaded
+function is_base_macro(call, home)
+    head = first(child_nodes(call))
+    path = dotted_names(head)
+    isnothing(path) && return false
+    name = last(path)
+    startswith(string(name), "@") || return false
+    isnothing(home) && return isdefined(Base, name) || isdefined(Core, name)
+    called = constant_value(home, path)
+    isnothing(called) && return false
+    isdefined(Base, name) && called === getfield(Base, name) && return true
+    isdefined(Core, name) && called === getfield(Core, name)
 end
 
-# A macro from outside the language: only its expansion shows what it reads.
-function is_foreign_macro(node)
+# A macro from outside the language: only its expansion shows what it reads
+function is_foreign_macro(node, home)
     JS.kind(node) == K"macrocall" || return false
     is_argument_hint(node) && return false
-    !is_base_macro(node)
+    !is_base_macro(node, home)
 end
 
 # The foreign macro calls under `node` that run with the form: outside quoted code, each outside any other.
-function foreign_macro_calls!(calls, node)
+function foreign_macro_calls!(calls, node, home)
     JS.kind(node) == K"quote" && return calls
-    if is_foreign_macro(node)
+    if is_foreign_macro(node, home)
         push!(calls, node)
         return calls
     end
     children = child_nodes(node)
     isnothing(children) && return calls
     for child in children
-        foreign_macro_calls!(calls, child)
+        foreign_macro_calls!(calls, child, home)
     end
     calls
 end
 
-# The process's stdout and stderr are one pair every task shares, so one expansion at a time swaps them.
-const EXPANSION_LOCK = ReentrantLock()
-
-# The code `macroexpand` makes of a call in `home`, as `Some`, since a macro may expand to `nothing`; nothing when the
-# package's macro throws. What it prints is discarded.
+# The code `macroexpand` makes of a call in `home`, as `Some` since a macro may expand to nothing; nothing on a throw
 function macro_expansion(home::Module, call, is_hygienic::Bool)
     expression = Expr(call)
     try
-        lock(EXPANSION_LOCK) do
-            redirect_stdout(devnull) do
-                redirect_stderr(devnull) do
-                    expanded = macroexpand(home, expression; legacyscope = is_hygienic)
-                    Some(expanded)
-                end
-            end
-        end
+        expanded = macroexpand(home, expression; legacyscope = is_hygienic)
+        Some(expanded)
     catch failure
         failure isa InterruptException && rethrow()
         nothing
@@ -163,7 +160,7 @@ function macro_names(form, home, reads::MacroReads, is_hygienic::Bool)
         end
         if kind == K"macrocall"
             is_argument_hint(node) && continue
-            is_base_macro(node) || continue
+            is_base_macro(node, home) || continue
         elseif kind != K"cmdstring"
             continue
         end
@@ -173,7 +170,7 @@ function macro_names(form, home, reads::MacroReads, is_hygienic::Bool)
         end
     end
     EVERY_NAME in names && return names
-    for call in foreign_macro_calls!(JS.SyntaxNode[], form)
+    for call in foreign_macro_calls!(JS.SyntaxNode[], form, home)
         expanded = expansion_names!(reads, home, call, is_hygienic)
         isnothing(expanded) && return push!(names, EVERY_NAME)
         union!(names, expanded)
@@ -400,8 +397,11 @@ function check_unused_bindings(index::SourceIndex, defined, added, project, owne
     for file in index.files
         add_unused_findings!(findings, file, reads_of, reads)
     end
+    ignored = Finding[]
     for (value, all_methods) in owned_methods(defined, added, owned)
-        add_ignored_findings!(findings, value, all_methods, project, index, recorded, reads_of, reads)
+        add_ignored_findings!(ignored, value, all_methods, project, index, recorded, reads_of, reads)
     end
-    findings
+    # The functions come in identity order, which differs between Julia builds, so their place orders the findings
+    sort!(ignored; by = finding -> (finding.file, finding.line, finding.symbol, string(finding.mod)))
+    append!(findings, ignored)
 end

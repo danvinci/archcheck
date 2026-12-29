@@ -133,6 +133,7 @@ end
     ctx = case_context(UNUSED_REACH)
     found = ArchCheck.run(UnusedBindings(), ctx)
     ignored = [f for f in found if f.kind === :ignored_parameter]
+    @test issorted(ignored; by = finding -> (finding.file, finding.line, finding.symbol))
     rows = evidence_rows(ignored, :position, :methods)
     expected = [
         (:ignored_parameter, "dropped_sub:1", "1", "1"),
@@ -144,4 +145,68 @@ end
         (:ignored_parameter, "routes:1", "1", "2"),
     ]
     @test rows == expected
+end
+
+const UNUSED_SHADOWED = load_package("UnusedShadowed", """
+    module Custom
+    macro assert(_message)
+        nothing
+    end
+    macro parse_str(_text)
+        nothing
+    end
+    macro nothing_str(_text)
+        nothing
+    end
+    end
+    module Owned
+    macro assert(_message)
+        nothing
+    end
+    macro parse_str(_text)
+        nothing
+    end
+    macro nothing_str(_text)
+        nothing
+    end
+    owned(y) = @assert "y"
+    str_local(y) = parse"y"
+    str_nothing(y) = nothing"y"
+    end
+    qualified(y) = Custom.@assert "y"
+    str_custom(y) = Custom.parse"y"
+    str_custom_nothing(y) = Custom.nothing"y"
+    based(y) = Base.@assert true "y"
+    prefixed(y) = @Base.assert true "y"
+    bare(y) = @assert true "y"
+    """)
+
+@testset "a package macro sharing a Base macro's name is expanded, and Base's own reads the words it writes" begin
+    ctx = case_context(UNUSED_SHADOWED)
+    found = ArchCheck.run(UnusedBindings(), ctx)
+    unread = sort([finding.symbol for finding in found if finding.kind === :unused_argument])
+    @test unread == ["owned:y", "qualified:y", "str_custom:y", "str_custom_nothing:y", "str_local:y", "str_nothing:y"]
+end
+
+const UNUSED_RELAY = load_package("UnusedRelay", """
+    const RELAYING = Ref(false)
+    macro relayed(ex)
+        RELAYING[] && wait(Threads.@spawn println("another task's line"))
+        esc(ex)
+    end
+    relays(y) = @relayed 1
+    """)
+
+@testset "a line another task prints while a macro expands reaches its stream" begin
+    ctx = case_context(UNUSED_RELAY)
+    check = UnusedBindings()
+    UNUSED_RELAY.pkg.RELAYING[] = true
+    printed = mktemp() do path, io
+        redirect_stdout(io) do
+            ArchCheck.run(check, ctx)
+        end
+        flush(io)
+        read(path, String)
+    end
+    @test occursin("another task's line", printed)
 end
