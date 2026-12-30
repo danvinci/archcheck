@@ -76,16 +76,15 @@ function check_blanket_exports(index::SourceIndex)
     findings
 end
 
-function ReachModules(modules, package::Module, allowed)
+function ReachModules(modules, package::Module)
     by_key = Dict{Symbol,Module}()
     for loaded in modules
         key = module_key(loaded)
         by_key[key] = loaded
     end
     tracked = Set{Module}(modules)
-    opened = Set{Module}(allowed)
     top = top_modules()
-    ReachModules(by_key, tracked, package, opened, top)
+    ReachModules(by_key, tracked, package, top)
 end
 
 # A module's name as a finding states it: its dotted key in the package, its full path outside it.
@@ -97,16 +96,28 @@ end
 
 # One piece of code references are read in: a source file's module code, or an entry script.
 struct ReachUnit
-    path::String          # repo-relative path, or an entry script's walked path
+    path::String          # repo-relative path
     tree::JS.SyntaxNode   # the code
     from::Symbol          # key of the module the code belongs to; :Entry for an entry script, its name for an extension
 end
 
-# The unit's code reading `name` through `through`; nothing when `through` is the code's own module or one the
-# package reads on purpose, holds no such name, or declares it.
-function reach_finding(modules::ReachModules, unit::ReachUnit, home, through::Module, name::Symbol, line, via::Symbol)
+# A reach, with the module and name it reads, which an allowance names
+struct Reach
+    through::Module    # module the name is read through
+    name::Symbol       # name read through it
+    finding::Finding   # what the check reports unless an allowance covers the reach
+end
+
+# One allowance of internal names: the module that holds them, and where in the repository they may be read
+struct ReachAllowance
+    prefix::Union{Nothing,String}   # repo-relative file or directory it covers; nothing covers every file
+    holder::Module                  # module the allowed names are read through
+    name::Union{Nothing,Symbol}     # the one name it opens; nothing opens every name of `holder`
+end
+
+# A read of `name` through `through` that is a reach; nothing for the code's own module or a declared name
+function reach_of(modules::ReachModules, unit::ReachUnit, home, through::Module, name::Symbol, line, via::Symbol)
     through === home && return nothing
-    through in modules.allowed && return nothing
     isdefined(through, name) || return nothing
     Base.ispublic(through, name) && return nothing
     defining = binding_owner(through, name)
@@ -119,7 +130,8 @@ function reach_finding(modules::ReachModules, unit::ReachUnit, home, through::Mo
     evidence = [:via => string(via), :owner => owner]
     is_own = labelled in modules.tracked
     kind = is_own ? :reaches_own_internal : :reaches_internal
-    Finding(unit.from, kind, unit.path, symbol, line, detail, evidence)
+    finding = Finding(unit.from, kind, unit.path, symbol, line, detail, evidence)
+    Reach(through, name, finding)
 end
 
 # Each name one clause reads, with the module it reads it through: its path's names after the opening, and each
@@ -147,73 +159,108 @@ end
 add_listed_reads!(reads, ::Nothing, _items) = reads
 
 # Each name a using or import clause of the unit binds through a module, in a branch this Julia runs.
-function clause_reaches!(findings, unit::ReachUnit, modules::ReachModules, home, clauses)
+function clause_reaches!(reaches, unit::ReachUnit, modules::ReachModules, home, clauses)
     for clause in clauses
         in_skipped_branch(clause.node, unit.tree) && continue
         for (through, name) in clause_reads(clause)
-            found = reach_finding(modules, unit, home, through, name, clause.line, clause.keyword)
-            isnothing(found) || push!(findings, found)
+            found = reach_of(modules, unit, home, through, name, clause.line, clause.keyword)
+            isnothing(found) || push!(reaches, found)
         end
     end
 end
 
 # Each member the unit's code reads through a loaded module, the module its qualifier names resolved by the walk.
-function qualified_reaches!(findings, unit::ReachUnit, modules::ReachModules, home, reads)
+function qualified_reaches!(reaches, unit::ReachUnit, modules::ReachModules, home, reads)
     for read in reads
         is_member(read) || continue
         through = read.through
         isnothing(through) && continue
-        found = reach_finding(modules, unit, home, through, read.name, read.line, :qualified)
+        found = reach_of(modules, unit, home, through, read.name, read.line, :qualified)
         isnothing(found) && continue
         in_skipped_branch(read.qualifier, unit.tree) && continue
-        push!(findings, found)
+        push!(reaches, found)
     end
 end
 
 # reaches-internal: a name read through any module that neither exports nor declares it, by a qualified step or a
 # clause, in source, entry scripts and unloaded extensions alike. A module reading its own names is no reach.
-function check_reaches_internal(index::SourceIndex, mods, package::Module; allowed = ())
-    modules = ReachModules(mods, package, allowed)
-    findings = Finding[]
+function internal_reaches(index::SourceIndex, mods, package::Module)
+    modules = ReachModules(mods, package)
+    reaches = Reach[]
     for file in index.files
         home = get(modules.by_key, file.mod, nothing)
         isnothing(home) && continue
         unit = ReachUnit(file.path, file.tree, file.mod)
-        clause_reaches!(findings, unit, modules, home, file.scan.clauses)
-        qualified_reaches!(findings, unit, modules, home, file.scan.reads)
+        clause_reaches!(reaches, unit, modules, home, file.scan.clauses)
+        qualified_reaches!(reaches, unit, modules, home, file.scan.reads)
     end
     for code in index.scripts
-        unit = ReachUnit(code.path, code.tree, code.owner)
+        path = entry_relpath(index.repo, code.path)
+        unit = ReachUnit(path, code.tree, code.owner)
         home = script_home(modules, code.tree)
-        clause_reaches!(findings, unit, modules, home, code.scan.clauses)
-        qualified_reaches!(findings, unit, modules, home, code.scan.reads)
+        clause_reaches!(reaches, unit, modules, home, code.scan.clauses)
+        qualified_reaches!(reaches, unit, modules, home, code.scan.reads)
     end
-    unique(found -> (found.file, found.line, found.symbol), findings)
+    unique(reach -> (reach.finding.file, reach.finding.line, reach.finding.symbol), reaches)
 end
 
-# The reaches the package does not make on purpose, and a stale allowance for each allowed name no reach reads
-function allowed_reaches(found, allowed_names::Vector{Tuple{Module,Symbol}}, root::Module)
-    labels = Set{String}()
-    for (holder, name) in allowed_names
-        path = join(fullname(holder), ".")
-        push!(labels, "$path.$name")
-    end
-    kept = Finding[]
-    matched = Set{String}()
-    for finding in found
-        is_allowed = finding.kind === :reaches_internal && finding.symbol in labels
-        if is_allowed
-            push!(matched, finding.symbol)
-            continue
+# Whether an allowance opens a reach; none opens a reach into the package's own internals
+function allows(allowance::ReachAllowance, reach::Reach)
+    reach.finding.kind === :reaches_internal && reach.through === allowance.holder || return false
+    isnothing(allowance.name) || reach.name === allowance.name || return false
+    isnothing(allowance.prefix) || is_under(reach.finding.file, allowance.prefix)
+end
+
+# Whether an allowance opens some reach that no strictly narrower path allowance opens
+function is_needed(allowance::ReachAllowance, allowances::Vector{ReachAllowance}, reaches::Vector{Reach})
+    outer_prefix = allowance.prefix
+    for reach in reaches
+        allows(allowance, reach) || continue
+        is_covered = false
+        for other in allowances
+            inner_prefix = other.prefix
+            isnothing(inner_prefix) && continue
+            is_stricter = isnothing(outer_prefix) || (inner_prefix != outer_prefix && is_under(inner_prefix, outer_prefix))
+            if is_stricter && allows(other, reach)
+                is_covered = true
+                break
+            end
         end
-        push!(kept, finding)
+        is_covered || return true
     end
-    for label in sort!(collect(labels))
-        label in matched && continue
-        detail = label * " is allowed to be read and nothing reads it"
-        push!(kept, Finding(nameof(root), :stale_allowance, "", label, 0, detail))
+    false
+end
+
+# The stale allowance for an entry no reach needs, cited at its path prefix when it has one
+function stale_reach_finding(root::Module, allowance::ReachAllowance)
+    label = join(fullname(allowance.holder), ".")
+    if !isnothing(allowance.name)
+        label = "$label.$(allowance.name)"
     end
-    kept
+    place = ""
+    if !isnothing(allowance.prefix)
+        place = " under $(allowance.prefix)"
+    end
+    detail = "$label is allowed to be read$place and no reach needs it"
+    Finding(nameof(root), :stale_allowance, something(allowance.prefix, ""), label, 0, detail)
+end
+
+# The findings no allowance opens, then a stale allowance for each checked entry that is not needed
+function allowed_reaches(reaches::Vector{Reach}, allowances::Vector{ReachAllowance}, root::Module)
+    kept = Finding[]
+    for reach in reaches
+        any(allowance -> allows(allowance, reach), allowances) || push!(kept, reach.finding)
+    end
+    stale = Finding[]
+    for allowance in allowances
+        # A whole module allowed to every file is never stale
+        isnothing(allowance.prefix) && isnothing(allowance.name) && continue
+        is_needed(allowance, allowances, reaches) && continue
+        finding = stale_reach_finding(root, allowance)
+        push!(stale, finding)
+    end
+    sort!(stale; by = finding -> (finding.file, finding.symbol))
+    append!(kept, stale)
 end
 
 # The function a method adds to, when its signature names a singleton function.

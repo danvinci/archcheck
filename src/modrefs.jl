@@ -125,12 +125,11 @@ function dotted_names(node)::Union{Nothing,Vector{Symbol}}
     head
 end
 
-# The loaded modules a reference resolves against, and the outside ones whose internals the package reads on purpose.
+# The loaded modules a reference resolves against
 struct ReachModules
     by_key::Dict{Symbol,Module}   # each package module by its dotted key
     tracked::Set{Module}          # the package's own modules, which a finding names by key
     package::Module               # the package root, which an entry script knows by its name
-    allowed::Set{Module}          # outside modules whose internal names the package reads on purpose
     top::Dict{Symbol,Module}      # each loaded top-level module by name, where a path with no leading dot opens
 end
 

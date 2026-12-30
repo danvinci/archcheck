@@ -128,6 +128,27 @@ using .Cc
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 """)
 
+# Two source files write the same reaches in every form, and two scripts read one internal
+const TWIN_READS = load_package("TwinReads", """
+include("held/boundary.jl")
+include("open/reader.jl")
+""", [
+    "held/boundary.jl" => """
+    held_matched(x::Core.Compiler.MethodMatchInfo) = x
+    held_bounded(x::T) where {T<:Core.Compiler.MethodMatchInfo} = x
+    import Core.Compiler as HeldCompiler
+    using Base.Docs: meta as held_meta
+    """,
+    "open/reader.jl" => """
+    open_matched(x::Core.Compiler.MethodMatchInfo) = x
+    open_bounded(x::T) where {T<:Core.Compiler.MethodMatchInfo} = x
+    import Core.Compiler as OpenCompiler
+    using Base.Docs: meta as open_meta
+    """,
+    "../scripts/use.jl" => "Base.unwrap_unionall(Int)\n",
+    "../scripts/other.jl" => "Base.unwrap_unionall(Int)\n",
+])
+
 # The root documents and extends a function its inner module owns and exports; Julia files that docstring in the
 # root's docs.
 const DOC_ELSEWHERE = load_package("DocElsewhere", """
@@ -425,6 +446,91 @@ end
     @test kept == Set(["Base.isType", "Core.Compiler", "Base.Docs.meta", "Base.Compiler.widenconst", "Base.@_inline_meta"])
     stale = only(finding for finding in found if finding.kind === :stale_allowance)
     @test stale.symbol == "Base.never_read"
+end
+
+@testset "a path-scoped allowance opens its modules and names under that path alone" begin
+    ctx = case_context(TWIN_READS)
+    held_path = joinpath("src", "held", "boundary.jl")
+    open_path = joinpath("src", "open", "reader.jl")
+    reaches_in(found, path) = sort!([(finding.line, finding.symbol) for finding in found if finding.file == path])
+    written = [
+        (1, "Base.Compiler.MethodMatchInfo"), (1, "Core.Compiler"), (2, "Base.Compiler.MethodMatchInfo"),
+        (2, "Core.Compiler"), (3, "Core.Compiler"), (4, "Base.Docs.meta"),
+    ]
+    unscoped = ArchCheck.run(ReachesInternal(), ctx)
+    @test reaches_in(unscoped, held_path) == written
+    opened = (Core => (:Compiler,), Base.Compiler, Base.Docs => (:meta,))
+    scoped = ArchCheck.run(ReachesInternal(allowed = (held_path => opened,)), ctx)
+    @test reaches_in(scoped, open_path) == written
+    @test length(scoped) == length(written)
+end
+
+@testset "a path-scoped module or name that opens no reach is a stale allowance" begin
+    ctx = case_context(PACKAGE_PATH)
+    wrapper_path = joinpath("src", "aa", "Aa.jl")
+    foreign_path = joinpath("src", "bb", "foreign.jl")
+    allowed = (wrapper_path => Base.Compiler, foreign_path => (Base.Docs => (:never_read,)))
+    found = ArchCheck.run(ReachesInternal(; allowed), ctx)
+    stale = [(finding.file, finding.symbol) for finding in found if finding.kind === :stale_allowance]
+    @test stale == [(wrapper_path, "Base.Compiler"), (foreign_path, "Base.Docs.never_read")]
+    @test_throws ArgumentError ReachesInternal(allowed = (foreign_path => :Base,))
+end
+
+@testset "a directory prefix covers its own files, and an entry script is scoped by its repo-relative path" begin
+    scripts = joinpath(TWIN_READS.root, "scripts")
+    ctx = case_context(TWIN_READS; entry_dirs = [scripts])
+    use_path = joinpath("scripts", "use.jl")
+    other_path = joinpath("scripts", "other.jl")
+    open_path = joinpath("src", "open", "reader.jl")
+    held = "src/held" => (Core, Base.Compiler, Base.Docs)
+    look_alike = "src/hel" => Base.Docs
+    script = use_path => (Base => (:unwrap_unionall,))
+    found = ArchCheck.run(ReachesInternal(allowed = (held, look_alike, script)), ctx)
+    reported = Set((finding.kind, finding.file) for finding in found)
+    @test reported == Set([(:reaches_internal, open_path), (:reaches_internal, other_path),
+                           (:stale_allowance, "src/hel")])
+end
+
+@testset "no allowance opens a reach into the package's own internals" begin
+    ctx = case_context(PACKAGE_PATH)
+    submodule = PACKAGE_PATH.pkg.Aa
+    use_path = joinpath("src", "cc", "use.jl")
+    own_reaches(found) = [(finding.file, finding.line, finding.symbol)
+                          for finding in found if finding.kind === :reaches_own_internal]
+    plain = ArchCheck.run(ReachesInternal(), ctx)
+    unallowed = own_reaches(plain)
+    @test (use_path, 1, "Aa.g") in unallowed
+    check = ReachesInternal(allowed = (submodule, use_path => submodule))
+    found = ArchCheck.run(check, ctx)
+    @test own_reaches(found) == unallowed
+    @test [finding.file for finding in found if finding.kind === :stale_allowance] == [use_path]
+end
+
+@testset "a checked allowance is stale when narrower paths already open every reach it would" begin
+    foreign_path = joinpath("src", "bb", "foreign.jl")
+    held_path = joinpath("src", "held", "boundary.jl")
+    function stale_rows(case, allowed)
+        found = ArchCheck.run(ReachesInternal(; allowed), case_context(case))
+        [(finding.file, finding.symbol) for finding in found if finding.kind === :stale_allowance]
+    end
+    @test stale_rows(PACKAGE_PATH, (Base, foreign_path => Base)) == []
+    typed = Base => (:isType,)
+    @test stale_rows(PACKAGE_PATH, ("src" => typed, foreign_path => typed)) == [("src", "Base.isType")]
+    meta = Base.Docs => (:meta,)
+    @test stale_rows(TWIN_READS, ("src" => meta, held_path => meta)) == []
+end
+
+@testset "a path is canonical, and a path outside the repository or an empty allowance is refused" begin
+    ctx = case_context(TWIN_READS)
+    check = ReachesInternal(allowed = ("src/held/" => Random, "src/held" => Random))
+    found = ArchCheck.run(check, ctx)
+    stale = [(finding.file, finding.symbol) for finding in found if finding.kind === :stale_allowance]
+    @test stale == [("src/held", "Random")]
+    refused = ("" => Base, "." => Base, "../x" => Base, "/abs" => Base, Base => (), "src/held" => (),
+               "src/held" => (Base => (),))
+    for entry in refused
+        @test_throws ArgumentError ReachesInternal(allowed = (entry,))
+    end
 end
 
 @testset "a qualifier resolves from the module its code sits in, so two modules of one name stay apart" begin

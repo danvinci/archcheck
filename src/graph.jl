@@ -696,7 +696,7 @@ function outside_modules(build::IndexBuild)
     tracked = Set{Module}(loaded)
     by_key = copy(build.loaded)
     top = top_modules()
-    ReachModules(by_key, tracked, build.package, Set{Module}(), top)
+    ReachModules(by_key, tracked, build.package, top)
 end
 
 # Entry dirs stay unloaded and each file parses once; a file two listed dirs hold is one script.

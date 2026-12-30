@@ -169,30 +169,50 @@ struct VisibilityWidening <: Check
     strict::Bool   # a module enclosing the binding's owner counts
 end
 VisibilityWidening(; strict::Bool = false) = VisibilityWidening(strict)
-"""Runs in `CHECKS`. Code reads a name through a module that neither exports it nor declares it public, one of the package's modules or any other: a step of a qualified path, a qualified method or macro name, or a name a `using` or `import` clause binds, in source files and entry scripts alike. A name one of the package's own modules owns, an extension's included, is a `reaches_own_internal`; any other owner's is a `reaches_internal`. `allowed` names the outside modules whose internals the package reads on purpose, each whole or as `module => (names...)`, and a name so allowed that nothing reads is a stale allowance, an error as `CallerAllowlist`'s is"""
-struct ReachesInternal{N} <: Check
-    allowed::NTuple{N,Module}                   # outside modules whose internal names the package reads on purpose
-    allowed_names::Vector{Tuple{Module,Symbol}} # each outside module's internal names the package reads on purpose
+"""Runs in `CHECKS`. Code reads a name through a module that neither exports it nor declares it public, one of the package's modules or any other: a step of a qualified path, a qualified method or macro name, or a name a `using` or `import` clause binds, in source files and entry scripts alike. A name one of the package's own modules owns, an extension's included, is a `reaches_own_internal`; any other owner's is a `reaches_internal`. `allowed` opens a `reaches_internal` alone: each entry is a module, whole, or `module => (names...)`, for every file, or `path => ...`, one of those or a tuple of them, for the repo-relative file or directory at `path`. Every entry but a module allowed to every file is a stale allowance, an error as `CallerAllowlist`'s is, unless it opens a reach that no narrower path opens"""
+struct ReachesInternal <: Check
+    allowances::Vector{ReachAllowance}   # internal names of outside modules the package reads on purpose
 end
 
 function ReachesInternal(; @nospecialize(allowed::Tuple = ()))
-    modules = Module[]
-    named = Tuple{Module,Symbol}[]
+    allowances = ReachAllowance[]
     for entry in allowed
-        add_allowance!(modules, named, entry)
+        if !(entry isa Pair{<:AbstractString})
+            add_allowance!(allowances, nothing, entry)
+            continue
+        end
+        written = entry.first
+        normalized = normpath(String(written))
+        prefix = String(rstrip(normalized, '/'))
+        is_inside = !isabspath(written) && prefix != "." && prefix != ".." && !startswith(prefix, "../")
+        targets = entry.second isa Tuple ? entry.second : (entry.second,)
+        if !is_inside || isempty(targets)
+            message = "ReachesInternal scopes modules or names to a repo-relative file or directory, not $entry"
+            throw(ArgumentError(message))
+        end
+        for target in targets
+            add_allowance!(allowances, prefix, target)
+        end
     end
-    ReachesInternal(Tuple(modules), named)
+    ReachesInternal(unique!(allowances))
 end
 
-add_allowance!(modules, _named, entry::Module) = push!(modules, entry)
+function add_allowance!(allowances, prefix, holder::Module)
+    allowance = ReachAllowance(prefix, holder, nothing)
+    push!(allowances, allowance)
+end
 
-function add_allowance!(_modules, named, entry::Pair{Module,<:Tuple{Vararg{Symbol}}})
+function add_allowance!(allowances, prefix, entry::Pair{Module,<:Tuple{Symbol,Vararg{Symbol}}})
     holder, names = entry
     for name in names
-        push!(named, (holder, name))
+        allowance = ReachAllowance(prefix, holder, name)
+        push!(allowances, allowance)
     end
-    named
+    allowances
 end
+
+add_allowance!(_allowances, _prefix, @nospecialize(entry)) =
+    throw(ArgumentError("ReachesInternal allows a module or `module => (names...)`, not $entry"))
 """Runs in `CHECKS`. A closure assigns a captured local in more than one place, so lowering boxes it."""
 struct BoxedCaptures <: Check end
 """Runs in `CHECKS`. A method names an argument or assigns a local that no read resolves to, or every method of a function the package owns leaves one position unread under one declared type. A name starting with `_` is exempt from the first two. A name a Base or Core macro call writes counts as read, and so does one any other macro's expansion holds, or every name when that expansion throws. A stub, a method whose whole body is one `throw` call, declares its arguments and leaves none unread"""
@@ -271,11 +291,9 @@ kinds(::StaleExports) = (:stale_export => :advisory,)
 run(check::VisibilityWidening, ctx) = check_visibility_widening(package_modules(ctx), ctx.index; strict = check.strict)
 kinds(::VisibilityWidening) = (:visibility_widening => :advisory,)
 
-# One compiled run for every length of `allowed`.
-function run(@nospecialize(check::ReachesInternal), ctx)
-    allowed = collect(Module, check.allowed)
-    found = check_reaches_internal(ctx.index, ctx.mods, ctx.root; allowed)
-    allowed_reaches(found, check.allowed_names, ctx.root)
+function run(check::ReachesInternal, ctx)
+    reaches = internal_reaches(ctx.index, ctx.mods, ctx.root)
+    allowed_reaches(reaches, check.allowances, ctx.root)
 end
 kinds(::ReachesInternal) = (:reaches_internal => :advisory, :reaches_own_internal => :advisory,
                             :stale_allowance => :error)
