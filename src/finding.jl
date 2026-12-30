@@ -40,8 +40,7 @@ const REPORT_FIELDS = (:module, :kind, :severity, :file, :line, :symbol, :detail
 # The fields of a report line that identify its finding across runs; parsing a line into it skips the others
 const ReportKey = NamedTuple{(:module, :kind, :file, :symbol), NTuple{4,String}}
 
-# One JSON object per line, greppable per module. `severity` is the one the gate applied, promotions included. Every
-# field has a concrete type, so one compiled writer serves every finding.
+"Writes each finding as one JSON line to `io`, applying the severities in `severity`"
 function emit_jsonl(io::IO, findings::Vector{Finding}, severity::Dict{Symbol,Symbol})
     for f in findings
         evidence = Dict{String,String}(string(key) => value for (key, value) in f.evidence)
@@ -53,7 +52,7 @@ function emit_jsonl(io::IO, findings::Vector{Finding}, severity::Dict{Symbol,Sym
     end
 end
 
-# `key value` pairs, fixed vocabulary per kind, no adjectives.
+"Formats a finding's evidence pairs as space-separated key and value text"
 render_evidence(f::Finding) = join(("$k $v" for (k, v) in f.evidence), "  ")
 
 # Fingerprints from the previous run's report. `nothing` when there is no usable previous run: a partly
@@ -83,6 +82,7 @@ end
 location(f::Finding) = isempty(f.symbol) ? f.file :
                        f.line > 0 ? "$(f.file):$(f.line):$(f.symbol)" : "$(f.file):$(f.symbol)"
 
+"Prints findings grouped by module with their severity marks, locations and evidence"
 function print_findings(io::IO, findings, severity)
     isempty(findings) && return println(io, "  no findings")
     by_mod = Dict{Symbol,Vector{Finding}}()
@@ -104,7 +104,7 @@ end
 # Inset under a finding line: 24 spaces, the width of the mark, owner and kind columns.
 const EVIDENCE_PAD = "                        "
 
-# The delta in full, the standing set as per-kind counts. Rank order so consecutive runs diff cleanly.
+"Prints the run summary, new findings against the previous report, and standing counts per severity"
 function print_architecture(io::IO, findings, new, fixed, rank, severity)
     standing = length(findings) - length(new)
     println(io, "\narchitecture   $(length(findings)) findings   ",

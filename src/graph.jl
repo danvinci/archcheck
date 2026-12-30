@@ -1,7 +1,6 @@
 # Source index: one parse of each module-owned file, with its rank, scan and cross-module references.
 
-# One module's code in one source file: a whole file, or a module block inside one, which shares its path.
-# (modrank, filerank) is the layer coordinate the rank checks compare.
+"One module's code in one source file with its layer rank, scan, parsed tree and method bodies"
 struct FileNode
     mod::Symbol       # owning module
     path::String      # repo-relative path
@@ -40,7 +39,7 @@ struct NonliteralInclude
     directory::String    # repo-relative directory the literal pieces name; empty when they name none
 end
 
-# src/ and the entry dirs. Every check reads a slice; nothing re-walks the tree.
+"The one parse of a package's src/ and entry directories, holding ranks, scans, refs and forms"
 struct SourceIndex
     repo::String                            # the root every path below is relative to
     rank::Dict{Symbol,Vector{Int}}          # module, nested ones by dotted key -> its load position in each enclosing module

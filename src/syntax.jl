@@ -66,7 +66,7 @@ struct ImportClause
     opening::Int                   # names the opening takes: 1, or 0 when the path opens at an enclosing module
 end
 
-# One file's top-level defs and every name its code reads; `refs` and `modrefs` file the reads by definition.
+"One file's top-level definitions, name references, imports, callsites and local bindings"
 struct FileScan
     funcs::Vector{Symbol}                                        # top-level function names, source order
     constructors::Set{Symbol}                                    # type names a top-level curly head (`T{P}(x) = ...`) adds methods to

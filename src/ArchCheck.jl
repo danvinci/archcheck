@@ -76,6 +76,7 @@ include("checks_file_writes.jl")
 include("checks_mutable_structs.jl")
 include("checks_mutable_globals.jl")
 include("checks_split_records.jl")
+include("checks_public_docstrings.jl")
 include("catalog.jl")
 include("gate.jl")
 
@@ -97,6 +98,7 @@ export WrittenAny, StringPayloads
 export OwnTypeMethods, ImportAllowlist, TakerAllowlist, HolderAllowlist
 export UndefinedGlobals, PairwiseConcat, LiteralTableClones, CartesianBreaks, SplitRecords
 export CatchBlocks, FileWrites, MutableStructs, MutableGlobals
+export PublicDocstrings
 export Derived, PriorRun
 export SourceIndex, FileNode, FileScan, MethodSite, CallSite, MethodGraph
 export Observation
