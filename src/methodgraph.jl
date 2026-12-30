@@ -272,42 +272,33 @@ function reached_expansions(entries, caused, callees)
     counted
 end
 
-# One inference for every reader: the frame keeps its resolved calls and, per statement, its call info, effect flags
-# and readers; `src` is the unoptimized code. Nothing when inference fails.
-function inference_frame(instance::Core.MethodInstance, interp)
-    Core.Compiler.typeinf_frame(interp, instance, false)
-end
-
-# The code `code_typed` returns, built from the frame the way `Core.Compiler.typeinf_frame` builds it when asked to
-# optimize (Compiler/src/typeinfer.jl); nothing for a constant result, whose code calls nothing.
-function optimized_code(frame, interp)
-    Core.Compiler.result_is_constabi(interp, frame.result) && return nothing
-    state = Core.Compiler.OptimizationState(frame, interp)
-    Core.Compiler.optimize(interp, state, frame.result)
-    inlined = Core.svec(state.inlining.edges...)
-    Core.Compiler.ir_to_codeinf!(state, frame, inlined)
-end
-
-# Every call the frame's code writes, read before the optimizer rewrites the statements it describes. Inference
-# leaves `stmt_info`, `ssaflags` and `ssavalue_uses` indexed as `src.code` (Compiler/src/inferencestate.jl).
+# Every call the frame's code writes, read before the optimizer rewrites the statements it describes
 function record_calls!(facts, frame)
-    code = frame.src
-    for position in eachindex(code.code)
-        info = frame.stmt_info[position]
-        branches = call_branches!(Core.Compiler.MethodMatchInfo[], info)
-        if holds_unknown_apply(info)
-            record_apply_veto!(facts, frame, position, branches, info)
-            continue
-        end
-        if isempty(branches)
-            fact = unknown_call(frame, position, info)
-            isnothing(fact) || merge_fact!(facts, fact)
-            continue
-        end
-        route = call_route(info)
-        fact = call_fact(frame, position, branches, route)
-        isnothing(fact) || merge_fact!(facts, fact)
+    for position in eachindex(frame.src.code)
+        summary = dispatch_summary(frame, position)
+        summary.kind == DISPATCH_NONE && continue
+        is_matched = summary.kind == DISPATCH_MATCHED
+        fact = is_matched ? call_fact(frame, position, summary) : unknown_fact(frame, position, summary.kind)
+        isnothing(fact) && continue
+        merge_fact!(facts, fact)
+        # A splat with a member left unknown adds a veto beside what its other members proved
+        is_matched && summary.has_unknown_apply || continue
+        veto = veto_fact(fact.file, fact.line, fact.callee, fact.via, fact.is_used)
+        merge_fact!(facts, veto)
     end
+end
+
+# A call inference left unknown gets a fact that vetoes a failure and a dropped value instead of agreeing by absence
+function unknown_fact(frame, position, kind::DispatchKind)
+    code = frame.src
+    statement = code.code[position]
+    named = kind == DISPATCH_UNKNOWN_APPLY ? applied_callee(code, statement) : named_callee(code, statement)
+    isnothing(named) && return nothing
+    callee = named[1]
+    via = named[2]
+    file, line = statement_location(code.debuginfo, frame.linfo, position)
+    is_used = is_read(frame, position)
+    veto_fact(file, line, callee, via, is_used)
 end
 
 # A call stored to a local is one statement, and the call sits on the right of `=`.
@@ -329,66 +320,8 @@ function is_read(frame, position)
     !is_bare_call || !isempty(frame.ssavalue_uses[position])
 end
 
-# Inference records `NoCallInfo` when more methods match than it considers. That instance proves nothing about the
-# call, so the fact vetoes a failure and a dropped value instead of agreeing by absence.
-function unknown_call(frame, position, ::Core.Compiler.NoCallInfo)
-    code = frame.src
-    statement = code.code[position]
-    named = named_callee(code, statement)
-    isnothing(named) && return nothing
-    file, line = statement_location(frame.src.debuginfo, frame.linfo, position)
-    is_used = is_read(frame, position)
-    callee = named[1]
-    via = named[2]
-    veto_fact(file, line, callee, via, is_used)
-end
-
-unknown_call(_frame, _position, @nospecialize(::Any)) = nothing
-
-# A splatted call keeps its dispatch in `ApplyCallInfo`, and a union of splat shapes keeps one per member.
-# `NoCallInfo` inside either proves nothing about that splat, the same as a direct call left without call info.
-function holds_unknown_apply(info::Core.Compiler.ApplyCallInfo)
-    holds_unknown_call(info.call)
-end
-
-function holds_unknown_apply(info::Core.Compiler.UnionSplitApplyCallInfo)
-    for inner in info.infos
-        holds_unknown_apply(inner) && return true
-    end
-    false
-end
-
-holds_unknown_apply(@nospecialize(::Any)) = false
-
-holds_unknown_call(::Core.Compiler.NoCallInfo) = true
-holds_unknown_call(@nospecialize(::Any)) = false
-
-function record_apply_veto!(facts, frame, position, branches, info)
-    route = call_route(info)
-    if isempty(branches)
-        fact = unknown_apply(frame, position, route)
-        isnothing(fact) || merge_fact!(facts, fact)
-        return
-    end
-    known = call_fact(frame, position, branches, route)
-    isnothing(known) && return
-    merge_fact!(facts, known)
-    veto = veto_fact(known.file, known.line, known.callee, known.via, known.is_used)
-    merge_fact!(facts, veto)
-end
-
-# The splatted call is `_apply_iterate(iterate, f, spreads...)`, so the callee is the third argument.
-function unknown_apply(frame, position, route)
-    code = frame.src
-    statement = code.code[position]
-    name = applied_name(code, statement)
-    isnothing(name) && return nothing
-    file, line = statement_location(frame.src.debuginfo, frame.linfo, position)
-    is_used = is_read(frame, position)
-    veto_fact(file, line, name, route, is_used)
-end
-
-function applied_name(code, statement::Expr)
+# The splatted call is `_apply_iterate(iterate, f, spreads...)`, so the callee is the third argument
+function applied_callee(code, statement::Expr)
     call = call_expression(statement)
     isnothing(call) && return nothing
     args = call.args
@@ -399,10 +332,10 @@ function applied_name(code, statement::Expr)
     isnothing(func) && return nothing
     name = callee_slot_name(func)
     name === Symbol("") && return nothing
-    name
+    (name, :apply)
 end
 
-applied_name(_code, @nospecialize(::Any)) = nothing
+applied_callee(_code, @nospecialize(::Any)) = nothing
 
 function named_callee(code, @nospecialize(statement))
     call = call_expression(statement)
@@ -454,78 +387,29 @@ function veto_fact(file, line, callee, via, is_used)
     CallFact(file, line, callee, via, is_used, false, "", false, false, false, false, false, false, false, false, "")
 end
 
-# The dispatches of one statement's call, each a `MethodMatchInfo` (Compiler/src/stmtinfo.jl): a splatted call keeps
-# its dispatch in each `ApplyCallInfo`, a union-split one a branch per member type
-call_branches!(found, info::Core.Compiler.ApplyCallInfo) = call_branches!(found, info.call)
-call_branches!(found, info::Core.Compiler.UnionSplitInfo) = append!(found, info.split)
-call_branches!(found, info::Core.Compiler.MethodMatchInfo) = push!(found, info)
-call_branches!(found, @nospecialize(_info)) = found
-
-function call_branches!(found, info::Core.Compiler.UnionSplitApplyCallInfo)
-    for inner in info.infos
-        call_branches!(found, inner)
-    end
-    found
-end
-
-call_route(::Core.Compiler.ApplyCallInfo) = :apply
-call_route(::Core.Compiler.UnionSplitApplyCallInfo) = :apply
-call_route(@nospecialize(_info)) = :call
-
-# A statement's effect flags are the call's effects at the argument types inference holds there
-# (`flags_for_effects`, Compiler/src/optimize.jl).
-has_flag(flags::UInt32, flag::UInt32) = flags & flag == flag
-
-# Inference types a call it proved unreachable `Union{}`, which lists no argument types, so it yields no fact.
-function call_fact(frame, position, branches, route)
-    parameters = signature_types(first(branches).atype)
+# Inference types a call it proved unreachable `Union{}`, which lists no argument types, so it yields no fact
+function call_fact(frame, position, summary::DispatchSummary)
+    signature = dispatch_first_signature(frame, position)
+    parameters = signature_types(signature)
     isempty(parameters) && return nothing
     is_keyword = length(parameters) >= 3 && parameters[1] === typeof(Core.kwcall)
     called = is_keyword ? parameters[3] : parameters[1]
+    route = summary.is_apply ? :apply : :call
     via = is_keyword ? :kwcall : route
     file, line = statement_location(frame.src.debuginfo, frame.linfo, position)
     is_used = is_read(frame, position)
-    is_failing = all(is_unmatched, branches)
-    failing = is_failing ? join((type_text(branch.atype) for branch in branches), "; ") : ""
-    is_stub = is_failing && has_no_method(called)
+    failing = summary.is_unmatched ? dispatch_failing_text(frame, position) : ""
+    is_stub = summary.is_unmatched && has_no_method(called)
     is_forward = is_keyword && !has_known_names(parameters[2])
-    flags = frame.ssaflags[position]
-    is_effect_free = has_flag(flags, Core.Compiler.IR_FLAG_EFFECT_FREE)
-    is_terminating = has_flag(flags, Core.Compiler.IR_FLAG_TERMINATES)
-    is_nothrow = has_flag(flags, Core.Compiler.IR_FLAG_NOTHROW)
-    is_consistent = has_flag(flags, Core.Compiler.IR_FLAG_CONSISTENT)
-    is_generated = any(matches_generated, branches)
-    returned = returned_type(branches)
+    effects = summary.effects
+    returned = dispatch_returned_type(frame, position)
     is_value = returned !== Nothing && returned !== Union{}
-    is_dropped = !is_used && is_effect_free
+    is_dropped = !is_used && effects.is_effect_free
     returns = is_dropped ? type_text(returned) : ""
     callee = callee_slot_name(called)
-    CallFact(file, line, callee, via, is_used, is_failing, failing, is_stub, is_forward, is_effect_free,
-             is_terminating, is_nothrow, is_consistent, is_generated, is_value, returns)
-end
-
-# A `MethodMatchInfo` holds the dispatch's matches in `results.matches` and, per match, the `CodeInstance` inference
-# produced for it in `edges`, or nothing (Compiler/src/stmtinfo.jl).
-is_unmatched(branch::Core.Compiler.MethodMatchInfo) = isempty(branch.results.matches)
-
-function matches_generated(branch::Core.Compiler.MethodMatchInfo)
-    for match in branch.results.matches
-        is_generated_method(match.method) && return true
-    end
-    false
-end
-
-# The union of the return types the matched instances inferred; a match inference left without an instance returns
-# what any call may.
-function returned_type(branches)
-    returned = Union{}
-    for branch in branches
-        for edge in branch.edges
-            inferred = edge isa Core.CodeInstance ? edge.rettype : Any
-            returned = Union{returned, inferred}
-        end
-    end
-    returned
+    CallFact(file, line, callee, via, is_used, summary.is_unmatched, failing, is_stub, is_forward,
+             effects.is_effect_free, effects.is_terminating, effects.is_nothrow, effects.is_consistent,
+             summary.is_generated, is_value, returns)
 end
 
 function has_no_method(@nospecialize(called))
@@ -540,7 +424,7 @@ function has_known_names(@nospecialize(keywords))
     first(keywords.parameters) isa Tuple
 end
 
-# The name a callee slot's type gives the call: a function's, a callable object type's, or a constructed type's.
+# The name a callee slot's type gives the call: a function's, a callable object type's, or a constructed type's
 function callee_slot_name(@nospecialize(called))
     func = function_instance(called)
     isnothing(func) || return nameof(func)
@@ -646,7 +530,7 @@ function landing_targets!(landings::CallLandings, call)
     found = Tuple{Method,Core.MethodInstance}[]
     for match in package_matches(call, landings)
         callee = written_method(match.method)
-        target = Core.Compiler.specialize_method(match)
+        target = specialize_match(match)
         push!(found, (callee, target))
     end
     landings.by_call[call] = found

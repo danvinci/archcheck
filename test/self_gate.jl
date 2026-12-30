@@ -173,7 +173,7 @@ end
 function inference_sites()
     callees = (:typeinf, :typeinf_frame, :inference_frame, :code_typed, :code_typed_by_type, :return_types, :report_opt)
     allowed = (
-        ("src/methodgraph.jl", :inference_frame),
+        ("src/julia_internals.jl", :inference_frame),
         ("src/methodgraph.jl", :expand_instance!),
         ("src/methodgraph.jl", :merge_declared_calls!),
         ("src/checks_opt.jl", :opt_counts),
@@ -182,28 +182,36 @@ function inference_sites()
     CallerAllowlist(callees, allowed)
 end
 
-# Julia internals with no public form in 1.14, each read only in the boundary file, whose every operation states
-# its contract.
+# A `ccall` is syntax rather than a qualified name, so no reach names it: only the boundary file writes one
 function internal_sites()
-    callees = (:visit, :kwarg_decl, :bodyfunction, :method_argnames, :fixup_stdlib_path, :moduleloc,
-               :meta, :Binding, :datatype_haspadding, :loaded_modules, :env_project_file, :parsed_toml, :PkgId,
-               :ccall, :_methods_by_ftype, :getdebugidx, :buildLineInfoNode, :maybe_root_module,
-               :unwrap_unionall, :rewrap_unionall, :has_free_typevars, :has_typevar, :fieldcount_noerror,
-               :uniontypes, :isType, :type_parameter,
-               :NativeInterpreter,
-               :InferenceParams, :infer_return_type, :return_types, :generating_output, :specializations,
-               :method_instance, :hasgenerator, :isvarargtype, :get_world_counter,
-               :ForwardToBackedgeIterator, :argextype, :widenconst, :pkgorigins, :parse_cache_header, :_crc32c,
-               :get_compileable_sig, :ignorelimited, :sptypes_from_meth_instance, :get_binding_type,
-               :get_edition, :current_project, :project_get_edition)
-    boundary = ("src/julia_internals.jl",)
-    CallerAllowlist(callees, (), boundary)
+    # The image gate names `ccall` to guard it, which counts as a reference
+    names_ccall = (("src/precompile.jl", :precompile_checks),)
+    CallerAllowlist((:ccall, Symbol("@ccall")), names_ccall, ("src/julia_internals.jl",))
 end
 
-# The internals ArchCheck reads on purpose: Base's reflection, loading and parser, Core's method types, inference and
-# its inlining record, recorded docstrings, and the exhibit modules whose planted internals the gate names.
-const READ_INTERNALS = (Base, Base.Filesystem => (:open,), Core, Base.Compiler, Base.IRShow, Base.Docs,
-                        Exhibits, Exhibits.Low, Exhibits.Shape, Exhibits.Contracts)
+# The internals ArchCheck reads on purpose, each opened only to the files that read it
+const READ_INTERNALS = (
+    "src/julia_internals.jl" => (Base, Core, Base.Compiler, Base.IRShow, Base.Docs, Base.Filesystem => (:open,)),
+    # The lowered and typed code, method and type objects the analyses outside the boundary file read by name
+    "src" => (
+        Core => (:Box, :Builtin, :CodeInfo, :CodeInstance, :Const, :GeneratedFunctionStub, :GotoIfNot,
+                 :IntrinsicFunction, :MethodInstance, :MethodMatch, :ReturnNode, :SSAValue, :SimpleVector,
+                 :SlotNumber, :TypeName, :Typeof, :TypeofVararg, :_apply_iterate, :kwcall, :svec),
+        Base => (:AbstractCmd, :JuliaSyntax, :RefValue, :SizeUnknown, :SyntaxGeneratedFunctionStub),
+    ),
+    "src/checks_boxed_captures.jl" => (Base => (:uncompressed_ast,),),
+    "src/checks_undefined_globals.jl" => (Base => (:uncompressed_ast,),),
+    "src/read_types.jl" => (Base => (:uncompressed_ast,),),
+    "src/precompile.jl" => (Base => (:Compiler, :IRShow),),
+    "test/fixtures/Exhibits/src/low/Low.jl" => (Core => (:eval,),),
+    "test/names/interface_tests.jl" => (Base => (:Compiler,),),
+    "test/names/piracy_tests.jl" => (Base => (:RefValue,), Core => (:kwcall,)),
+    "test/runtests.jl" => (Base => (:JuliaSyntax,), Core => (:eval,)),
+    "test/self_gate.jl" => (Base => (:Compiler, :IRShow), Core => (:kwcall,), Exhibits, Exhibits.Shape,
+                            Exhibits.Contracts),
+    "test/values/reach_tests.jl" => (Base => (:include,),),
+    "test/values/self_check_tests.jl" => (Base => (:unwrap_unionall,), Base.Docs => (:Binding, :meta)),
+)
 
 # A type or callable the scan reads off the analysed code can be any value, so the structs holding one stay open
 const OPEN_TYPE_FIELDS = (

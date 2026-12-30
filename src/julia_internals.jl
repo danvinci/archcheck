@@ -1,5 +1,5 @@
 # The Julia internals ArchCheck reads where 1.14 offers no public form. Each operation states the contract it rests
-# on; the self-gate's `internal_sites` pins every internal call to this file.
+# on. The self-gate's `ReachesInternal` allowances open whole `Base`, `Core` and compiler modules to this file alone
 
 # The bit of a method's dispatch status Julia sets while the method is the one `which` returns for its own signature
 # (julia.h); a method a later definition of the same signature overwrote loses it.
@@ -128,6 +128,116 @@ inferred_return_types(f) = Base.return_types(f)
 """A fresh interpreter with the default inference parameters in the current world; frames inferred with one share its
 cache."""
 inference_interpreter() = Base.Compiler.NativeInterpreter()
+
+# The frame `Core.Compiler.typeinf_frame` infers for an instance, `src` unoptimized; nothing when inference fails
+function inference_frame(instance::Core.MethodInstance, interp)
+    Core.Compiler.typeinf_frame(interp, instance, false)
+end
+
+# The optimized code of a frame, built as `typeinf_frame` builds it (Compiler/src/typeinfer.jl); nothing for a constant
+function optimized_code(frame, interp)
+    Core.Compiler.result_is_constabi(interp, frame.result) && return nothing
+    state = Core.Compiler.OptimizationState(frame, interp)
+    Core.Compiler.optimize(interp, state, frame.result)
+    inlined = Core.svec(state.inlining.edges...)
+    Core.Compiler.ir_to_codeinf!(state, frame, inlined)
+end
+
+# What a statement's `ssaflags` prove of its call at the inferred argument types (Compiler/src/optimize.jl)
+struct CallEffects
+    is_effect_free::Bool   # writes no state
+    is_terminating::Bool   # terminates
+    is_nothrow::Bool       # cannot throw
+    is_consistent::Bool    # equal arguments give an equal result
+end
+
+# A statement's call info: none that dispatches, a call or splat left without any, or matched dispatches
+@enum DispatchKind DISPATCH_NONE DISPATCH_UNKNOWN DISPATCH_UNKNOWN_APPLY DISPATCH_MATCHED
+
+# What inference recorded for one statement's dispatch, short of the types it matched
+struct DispatchSummary
+    kind::DispatchKind        # whether there are matched dispatches to read
+    is_apply::Bool            # a splatted call
+    has_unknown_apply::Bool   # a splat member was left without call info
+    is_unmatched::Bool        # matched, and no method matches any of its signatures
+    is_generated::Bool        # a method the call matches is `@generated`
+    effects::CallEffects      # what the statement's flags prove
+end
+
+# The dispatches of a call info, each a `MethodMatchInfo`, through its splats and union splits (stmtinfo.jl)
+call_branches!(found, info::Core.Compiler.ApplyCallInfo) = call_branches!(found, info.call)
+call_branches!(found, info::Core.Compiler.UnionSplitInfo) = append!(found, info.split)
+call_branches!(found, info::Core.Compiler.MethodMatchInfo) = push!(found, info)
+call_branches!(found, @nospecialize(_info)) = found
+
+function call_branches!(found, info::Core.Compiler.UnionSplitApplyCallInfo)
+    for inner in info.infos
+        call_branches!(found, inner)
+    end
+    found
+end
+
+# Whether a splatted call, or any member of a union of splat shapes, was left with `NoCallInfo`
+holds_unknown_apply(info::Core.Compiler.ApplyCallInfo) = info.call isa Core.Compiler.NoCallInfo
+holds_unknown_apply(info::Core.Compiler.UnionSplitApplyCallInfo) = any(holds_unknown_apply, info.infos)
+holds_unknown_apply(@nospecialize(_info)) = false
+
+# Whether a statement's `ssaflags` set an effect flag at its argument types (Compiler/src/optimize.jl)
+has_flag(flags::UInt32, flag::UInt32) = flags & flag == flag
+
+# The dispatches of a statement's call info, gathered anew for each question
+call_branches(frame, position) = call_branches!(Core.Compiler.MethodMatchInfo[], frame.stmt_info[position])
+
+# What inference recorded at `position`, read before the optimizer rewrites the frame's statements
+function dispatch_summary(frame, position)::DispatchSummary
+    info = frame.stmt_info[position]
+    flags = frame.ssaflags[position]
+    is_effect_free = has_flag(flags, Core.Compiler.IR_FLAG_EFFECT_FREE)
+    is_terminating = has_flag(flags, Core.Compiler.IR_FLAG_TERMINATES)
+    is_nothrow = has_flag(flags, Core.Compiler.IR_FLAG_NOTHROW)
+    is_consistent = has_flag(flags, Core.Compiler.IR_FLAG_CONSISTENT)
+    effects = CallEffects(is_effect_free, is_terminating, is_nothrow, is_consistent)
+    if info isa Core.Compiler.NoCallInfo
+        return DispatchSummary(DISPATCH_UNKNOWN, false, false, false, false, effects)
+    end
+    branches = call_branches(frame, position)
+    has_unknown_apply = holds_unknown_apply(info)
+    kind = DISPATCH_NONE
+    if !isempty(branches)
+        kind = DISPATCH_MATCHED
+    elseif has_unknown_apply
+        kind = DISPATCH_UNKNOWN_APPLY
+    end
+    is_apply = info isa Union{Core.Compiler.ApplyCallInfo,Core.Compiler.UnionSplitApplyCallInfo}
+    is_unmatched = kind == DISPATCH_MATCHED && all(branch -> isempty(branch.results.matches), branches)
+    is_generated = false
+    for branch in branches, match in branch.results.matches
+        is_generated |= is_generated_method(match.method)
+    end
+    DispatchSummary(kind, is_apply, has_unknown_apply, is_unmatched, is_generated, effects)
+end
+
+# The signature a matched statement's first dispatch was matched at, `MethodMatchInfo.atype`
+dispatch_first_signature(frame, position) = first(call_branches(frame, position)).atype
+
+# The union of the return types in each dispatch's `edges`; a match with no `CodeInstance` counts as `Any`
+function dispatch_returned_type(frame, position)
+    returned = Union{}
+    for branch in call_branches(frame, position), edge in branch.edges
+        inferred = edge isa Core.CodeInstance ? edge.rettype : Any
+        returned = Union{returned, inferred}
+    end
+    returned
+end
+
+# The signatures of a statement no method matches, as evidence prints them, `;`-joined
+function dispatch_failing_text(frame, position)
+    signatures = [type_text(branch.atype) for branch in call_branches(frame, position)]
+    join(signatures, "; ")
+end
+
+# The method instance a method match names, from `Core.Compiler.specialize_method`
+specialize_match(match::Core.MethodMatch) = Core.Compiler.specialize_method(match)
 
 # `argextype` accepts a non-expression and these expression heads in argument position (Compiler/src/optimize.jl).
 function can_read_argument(@nospecialize(arg))
