@@ -73,6 +73,7 @@ Configured rules join through `checks = (ArchCheck.CHECKS..., ...)`:
 | `HolderAllowlist` | Struct field storing a closed type (directly, as element, or as parameter) outside allowed holders (`stale_allowance` on unused entries). |
 | `OwnTypeMethods` | Method defined by a listed module on its own function taking no argument or a foreign argument type. |
 | `PublicDocstrings` | Public or exported type, function, or constant owned by the package without a non-empty docstring (enum values are covered by their type), plus optional wording checks (`max_length`, `single_line`, `allow_trailing_period`, `forbidden_chars`). |
+| `SameFields` | Group of two or more concrete package structs declaring at least two fields with the same set of field names (`allowed` lists deliberate groups; unused or mismatched groups report `stale_allowance`). |
 
 ## Declared values
 
