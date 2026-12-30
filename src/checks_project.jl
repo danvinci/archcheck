@@ -52,7 +52,7 @@ function CallerAllowlist(
     CallerAllowlist(targets, pairs, prefixes, dirs)
 end
 
-kinds(::CallerAllowlist) = (:unlisted_caller => :error, :stale_allowance => :error)
+kinds(@nospecialize(::CallerAllowlist)) = (:unlisted_caller => :error, :stale_allowance => :error)
 
 # Every exempt directory must cover at least one indexed source or configured script
 function require_covered(index::SourceIndex, scripts::Vector{EntryCode}, directory::String)
