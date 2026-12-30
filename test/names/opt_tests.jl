@@ -34,3 +34,81 @@ end
     @test :inferred_box in boxed_kinds
     @test !(:boxed_capture in boxed_kinds)
 end
+
+const OPT_SHARED = load_package("OptShared", """
+clean_callee(x::Float64) = x + 1.0
+dirty_callee(xs::Vector{Any}) = xs[1] + 1
+function boxed_callee(xs::Vector{Float64})
+    total = 0.0
+    foreach(x -> total += x, xs)
+    total
+end
+function ns_root(@nospecialize(x), items::Vector{Any})
+    items[1] + x + dirty_callee(items)
+end
+function entry_a(xs::Vector{Any}, ys::Vector{Float64})
+    ns_root(1, xs)
+    clean_callee(ys[1]) + dirty_callee(xs)
+end
+function entry_b(xs::Vector{Any}, ys::Vector{Float64})
+    boxed_callee(ys) + dirty_callee(xs) + clean_callee(ys[2])
+end
+function entry_c(xs::Vector{Any}, ys::Vector{Float64})
+    ns_root(1, xs)
+    clean_callee(ys[1])
+end
+""")
+
+function opt_summary(findings)
+    counts = Dict{Tuple{Symbol,String},Vector{Int}}()
+    for finding in findings
+        key = (finding.kind, finding.symbol)
+        raw = finding.kind === :runtime_dispatch ? ev(finding, :dispatches) : ev(finding, :boxes)
+        parsed = parse(Int, raw)
+        bucket = get!(counts, key, Int[])
+        push!(bucket, parsed)
+    end
+    for bucket in values(counts)
+        sort!(bucket)
+    end
+    counts
+end
+
+@testset "multi-entry opt analysis matches isolated entries across shared and nospecialize frames" begin
+    ctx = case_context(OPT_SHARED)
+    pkg = OPT_SHARED.pkg
+    dirty_entry = OptEntry(pkg.dirty_callee, Tuple{Vector{Any}})
+    ns_entry = OptEntry(pkg.ns_root, Tuple{Int,Vector{Any}})
+    entry_a = OptEntry(pkg.entry_a, Tuple{Vector{Any},Vector{Float64}})
+    entry_b = OptEntry(pkg.entry_b, Tuple{Vector{Any},Vector{Float64}})
+    entry_c = OptEntry(pkg.entry_c, Tuple{Vector{Any},Vector{Float64}})
+    entries = OptEntry[entry_a, entry_b, ns_entry, entry_c, ns_entry]
+
+    isolated = Finding[]
+    for entry in entries
+        single_check = OptAnalysis(OptEntry[entry])
+        single_findings = ArchCheck.run(single_check, ctx)
+        append!(isolated, single_findings)
+    end
+    forward = ArchCheck.run(OptAnalysis(entries), ctx)
+    reversed_entries = reverse(entries)
+    reversed = ArchCheck.run(OptAnalysis(reversed_entries), ctx)
+
+    expected = opt_summary(isolated)
+    @test opt_summary(forward) == expected
+    @test opt_summary(reversed) == expected
+
+    # Confirm the nospecialize frame contributes its own dispatches beyond the shared dirty callee
+    dirty_only = ArchCheck.run(OptAnalysis(OptEntry[dirty_entry]), ctx)
+    ns_only = ArchCheck.run(OptAnalysis(OptEntry[ns_entry]), ctx)
+    dirty_raw = ev(only(dirty_only), :dispatches)
+    ns_raw = ev(only(ns_only), :dispatches)
+    dirty_dispatches = parse(Int, dirty_raw)
+    ns_dispatches = parse(Int, ns_raw)
+    @test ns_dispatches > dirty_dispatches
+    # Reusing a cached frame as a non-root callee leaves its own dispatches uncounted
+    entry_c_only = ArchCheck.run(OptAnalysis(OptEntry[entry_c]), ctx)
+    entry_c_raw = ev(only(entry_c_only), :dispatches)
+    entry_c_dispatches = parse(Int, entry_c_raw)
+    @test entry_c_dispatches < ns_dispatches
+end

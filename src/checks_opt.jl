@@ -1,6 +1,18 @@
 # Opt analysis: a corpus of concrete calls, each judged on Julia's own inference by the rules of JET's `report_opt`
 # (JET src/analyzers/optanalyzer.jl)
 
+# Runtime dispatch and boxed-capture counts for one judged method instance
+struct OptCounts
+    dispatches::Int                     # runtime dispatches in optimized code
+    boxes::Int                          # boxed locals in unoptimized typed code
+end
+
+# Cached inference outcome for one method instance across entries in one run
+struct CachedOptFrame
+    called::Vector{Core.MethodInstance} # instances the frame's edges name
+    counts::Union{Nothing,OptCounts}    # counts once judged; nothing while cached only for traversal
+end
+
 """One concrete call in the opt-analysis corpus: a callable and its argument types as a `Tuple` type."""
 struct OptEntry{F, A<:Tuple}
     f::F                                # the callable the corpus names: a function or a type
@@ -24,16 +36,26 @@ struct OptAnalysis{E} <: Check
 end
 OptAnalysis() = OptAnalysis(OptEntry[])
 
-function entry_location(entry::OptEntry, recorded::RecordedPaths)
+function entry_location(@nospecialize(entry::OptEntry), recorded::RecordedPaths)
     m = which(entry.f, entry.argtypes)
     mod = module_key(m.module)
     file, line = method_site(m, recorded)
     (mod = mod, file = file, line = line)
 end
 
-# Each frame inference reaches from the entry, inferred again as its own frame. A judged frame counts each live call its
-# optimized code leaves to runtime dispatch and each local its typed code boxes; a constant result counts neither
-function opt_counts(@nospecialize(entry::OptEntry), modules, interp)
+# Dispatch and box counts for one judged inference frame; a constant result counts neither
+function judged_counts(frame, instance::Core.MethodInstance, interp)
+    # The optimizer rewrites `frame.src` in place
+    frame_boxes = count_boxes(frame.src)
+    code = optimized_code(frame, interp)
+    isnothing(code) && return OptCounts(0, 0)
+    frame_dispatches = count_dispatches(code, instance)
+    OptCounts(frame_dispatches, frame_boxes)
+end
+
+# Counts live runtime dispatches and boxed locals across frames reached from the entry; constant results count neither
+function opt_counts(@nospecialize(entry::OptEntry), modules, interp,
+                    cache::IdDict{Core.MethodInstance,CachedOptFrame})
     root = method_instance_at(entry.f, entry.argtypes)
     pending = Core.MethodInstance[root]
     seen = Base.IdSet{Core.MethodInstance}()
@@ -43,16 +65,25 @@ function opt_counts(@nospecialize(entry::OptEntry), modules, interp)
         instance = pop!(pending)
         instance in seen && continue
         push!(seen, instance)
-        frame = inference_frame(instance, interp)
-        isnothing(frame) && continue
-        append!(pending, called_instances(frame))
-        is_judged(instance, root, modules) || continue
-        # The optimizer rewrites `frame.src` in place
-        unoptimized = copy(frame.src)
-        code = optimized_code(frame, interp)
-        isnothing(code) && continue
-        boxes += count_boxes(unoptimized)
-        dispatches += count_dispatches(code, instance)
+        judged = is_judged(instance, root, modules)
+        cached = get(cache, instance, nothing)
+        if isnothing(cached) || (judged && isnothing(cached.counts))
+            frame = inference_frame(instance, interp)
+            if isnothing(frame)
+                cached = CachedOptFrame(Core.MethodInstance[], OptCounts(0, 0))
+            else
+                called = called_instances(frame)
+                counts = judged ? judged_counts(frame, instance, interp) : nothing
+                cached = CachedOptFrame(called, counts)
+            end
+            cache[instance] = cached
+        end
+        append!(pending, cached.called)
+        if judged
+            counts = cached.counts::OptCounts
+            boxes += counts.boxes
+            dispatches += counts.dispatches
+        end
     end
     (; dispatches, boxes)
 end
@@ -88,8 +119,9 @@ function check_opt_entries(entries; recorded, modules)
     findings = Finding[]
     module_set = Set{Module}(modules)
     interp = inference_interpreter()
+    cache = IdDict{Core.MethodInstance,CachedOptFrame}()
     for entry in entries
-        counts = opt_counts(entry, module_set, interp)
+        counts = opt_counts(entry, module_set, interp, cache)
         counts.dispatches == 0 && counts.boxes == 0 && continue
         mod, file, line = entry_location(entry, recorded)
         if counts.dispatches > 0
