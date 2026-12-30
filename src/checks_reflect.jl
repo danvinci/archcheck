@@ -297,11 +297,14 @@ function colliding_owners(owners, name, strict)
     colliding = Module[]
     for left in owners, right in owners
         left === right && continue
+        if !strict
+            is_nested = encloses(left, right) || encloses(right, left)
+            is_nested && continue
+        end
         left_value = getproperty(left, name)
         right_value = getproperty(right, name)
+        left_value === right_value && continue
         isequal(left_value, right_value) && continue
-        is_nested = encloses(left, right) || encloses(right, left)
-        is_nested && !strict && continue
         left in colliding || push!(colliding, left)
     end
     colliding
@@ -319,6 +322,7 @@ function check_dup_owners(mods, rank; strict::Bool)
     end
     findings = Finding[]
     for (name, owners) in by_name
+        length(owners) < 2 && continue
         colliding = colliding_owners(owners, name, strict)
         length(colliding) < 2 && continue
         keys = [module_key(mod) for mod in colliding]

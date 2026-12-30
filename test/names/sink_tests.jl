@@ -68,6 +68,25 @@ tokens() = 1
 include("lexer.jl")
 """, ["lexer.jl" => "module Lexer\nexport tokens\ntokens() = 2\nend\n"])
 
+const SHARED_OWNER = load_package("SharedOwner", """
+include("base/Origin.jl")
+using .Origin
+include("left/Left.jl")
+using .Left
+include("right/Right.jl")
+using .Right
+export shared_fn, equal_list, nested_same
+shared_fn() = 1
+const equal_list = [1, 2]
+nested_same() = 2
+include("nested/Child.jl")
+""", [
+    "base/Origin.jl" => "module Origin\nexport common_fn\ncommon_fn() = 1\nend\n",
+    "left/Left.jl" => "module Left\nusing ..Origin: common_fn\nexport common_fn, shared_list\nconst shared_list = [1, 2]\nend\n",
+    "right/Right.jl" => "module Right\nusing ..Origin: common_fn\nexport common_fn, shared_list\nconst shared_list = [1, 2]\nend\n",
+    "nested/Child.jl" => "module Child\nusing ..SharedOwner: shared_fn\nexport shared_fn, equal_list, nested_same\nconst equal_list = [1, 2]\nnested_same() = 3\nend\n",
+])
+
 const EXTRACT_BATCH = load_package("ExtractBatch", """
 include("lo/Lo.jl")
 using .Lo
@@ -273,6 +292,16 @@ end
     strict_found = ArchCheck.run(OwnerUniqueness(strict = true), ctx)
     nested = only(strict_found)
     @test ev(nested, :owners) == "NestedName Lexer"
+end
+
+@testset "identical and equal shared exports pass; differing nested exports collide only under strict" begin
+    ctx = case_context(SHARED_OWNER)
+    loose_found = ArchCheck.run(OwnerUniqueness(), ctx)
+    @test isempty(loose_found)
+    strict_found = ArchCheck.run(OwnerUniqueness(strict = true), ctx)
+    nested = only(strict_found)
+    @test nested.symbol == "nested_same"
+    @test ev(nested, :owners) == "SharedOwner Child"
 end
 
 @testset "two modules exporting one name bound to different objects collide, and a public name is no export" begin
