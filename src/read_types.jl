@@ -53,6 +53,24 @@ function merged_outcome(@nospecialize(typed), calls::Vector{UndeclaredCall})
     BranchOutcome(typed, calls)
 end
 
+# What a traced value is: a type, one undeclared call, or both joined
+const ReceiverOutcome = Union{Type,UndeclaredCall,BranchOutcome}
+
+# What a value traces to when it may be either: the union of the typed parts beside each undeclared call once
+function joined_outcome(@nospecialize(held), @nospecialize(added))
+    (isnothing(added) || held === added) && return held
+    isnothing(held) && return added
+    held isa Type && added isa Type && return Union{held,added}
+    calls = UndeclaredCall[]
+    for outcome in (held, added), call in undeclared_calls(outcome)
+        add_undeclared_call!(calls, call)
+    end
+    held_typed = something(typed_part(held), Union{})
+    added_typed = something(typed_part(added), Union{})
+    typed = Union{held_typed,added_typed}
+    merged_outcome(typed === Union{} ? nothing : typed, calls)
+end
+
 # One field read whose receiver traces to an undeclared package call
 struct UndeclaredRead
     callee::String              # module-qualified callee name
@@ -146,32 +164,38 @@ const IterateSteps = IdDict{Any,Union{Nothing,DataType}}
 # Sentinel label for an unlabelled `break`, `continue`, loop or block
 const NO_LABEL = Symbol("")
 
-# One `break` or `continue` whose target is still being walked
+# A `break` leaves its loop or block, a `continue` starts its next turn, and a `@goto` lands on its `@label`
+@enum JumpKind JUMP_BREAK JUMP_CONTINUE JUMP_GOTO
+
+# One jump written in the method or closure being walked
 struct PendingJump{S}
-    label::Symbol                    # the loop or block it names; NO_LABEL for the innermost one
+    label::Symbol                    # the loop, block or `@label` it names; NO_LABEL for the innermost loop or block
+    kind::JumpKind                   # which jump it is
     scope::S                         # the bindings where the jump is written
 end
 
 # One file's reads, walked in the namespace of the module or script that owns the file
-struct ReadState{N,E,U,C,D,S}
+struct ReadState{N,O,C,D,S}
     mod::N                           # the file's module or script namespace, where annotations and callees resolve
     scan::FileScan                   # the index record naming the local each identifier names
     project::Set{Module}             # loaded modules of the package being checked
     structs::Base.IdSet{DataType}    # concrete structs the package defines
-    reads::Vector{E}                 # reads on typed receivers
-    undeclared::Vector{U}            # reads tracing to undeclared package calls
+    outcomes::O                      # each field read's receiver outcome, joined over every walk of it
+    sites::Vector{JS.SyntaxNode}     # those field reads, in the order first walked
     inferred::C                      # the run's outside inference cache behind its lock
     declared::D                      # the run's package declared-return cache behind its lock
     steps::S                         # the run's iterate-step cache behind its lock
-    jumps::Vector{PendingJump{ScopeTypes}}   # jumps written so far that no enclosing loop or block has taken
+    jumps::Vector{PendingJump{ScopeTypes}}   # this method's jumps, less those its loops and blocks have taken
     try_writes::Vector{ScopeTypes}           # per open `try`, what each name held at its entry or since
 end
 
-# A walk starts with no pending jump and no open `try`
-function ReadState(mod, scan, project, structs, reads, undeclared, inferred, declared, steps)
+# A walk starts with no read, no pending jump and no open `try`
+function ReadState(mod, scan, project, structs, inferred, declared, steps)
+    outcomes = IdDict{JS.SyntaxNode,ReceiverOutcome}()
+    sites = JS.SyntaxNode[]
     jumps = PendingJump{ScopeTypes}[]
     try_writes = ScopeTypes[]
-    ReadState(mod, scan, project, structs, reads, undeclared, inferred, declared, steps, jumps, try_writes)
+    ReadState(mod, scan, project, structs, outcomes, sites, inferred, declared, steps, jumps, try_writes)
 end
 
 # What a name holds when it may hold any of these distinct values: the value, a union of types, or a step over them
@@ -990,8 +1014,7 @@ end
 
 # Each join or `try` write nests a step, so nested steps unwind on a stack and a long chain cannot overflow
 function step_value(state, step::BranchStep)
-    types = Type[]
-    calls = UndeclaredCall[]
+    joined = nothing
     seen = Base.IdSet{Deferred}()
     pending = reverse(step.options)
     while !isempty(pending)
@@ -1002,15 +1025,9 @@ function step_value(state, step::BranchStep)
             append!(pending, reverse(option.step.options))
             continue
         end
-        outcome = resolved(state, option)
-        typed = typed_part(outcome)
-        isnothing(typed) || push!(types, typed)
-        for call in undeclared_calls(outcome)
-            add_undeclared_call!(calls, call)
-        end
+        joined = joined_outcome(joined, resolved(state, option))
     end
-    typed_union = isempty(types) ? nothing : Union{types...}
-    merged_outcome(typed_union, calls)
+    joined
 end
 
 # The type an assignment or loop binds from an expression: an alias shares its entry; a call, index or chain defers

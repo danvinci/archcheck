@@ -568,6 +568,388 @@ end
     @test length(found) == length(lines)
 end
 
+@testset "a while-true body is read with what a turn carries back, and its exit takes its breaks' bindings" begin
+    head_pkg = load_package("LoopHead", """
+    include("owner/Owner.jl")
+    using .Owner
+    include("user/User.jl")
+    using .User
+    """, [
+        "owner/Owner.jl" => """
+        module Owner
+        export make_box, load_box
+        struct Box
+            secret::Int
+        end
+        make_box()::Box = Box(1)
+        load_box() = Box(2)
+        end
+        """,
+        "user/User.jl" => """
+        module User
+        using ..Owner: make_box, load_box
+        struct Mine
+            secret::Int
+        end
+        function rebound_before_break(done::Bool, own::Mine)
+            env = own
+            while true
+                env = own
+                done && break
+                env = make_box()
+            end
+            env.secret
+        end
+        function rebound_beside_continue(step::Int, own::Mine)
+            env = own
+            while true
+                env = own
+                if step > 1
+                    env = make_box()
+                    continue
+                end
+                break
+            end
+            env.secret
+        end
+        function read_on_first_turn(done::Bool, own::Mine)
+            row = make_box()
+            while true
+                env = identity(row)
+                env.secret
+                row = own
+                done && break
+            end
+        end
+        function read_on_both_turns(done::Bool, own::Mine)
+            env = make_box()
+            while true
+                env.secret
+                env = own
+                done && break
+            end
+        end
+        function read_on_second_turn(done::Bool, own::Mine)
+            env = own
+            while true
+                env.secret
+                env = make_box()
+                done && break
+            end
+        end
+        function undeclared_on_both_turns(done::Bool)
+            row = load_box()
+            while true
+                row.secret
+                row = load_box()
+                done && break
+            end
+        end
+        function fresh_each_turn(done::Bool, own::Mine)
+            while true
+                done && (kept = own)
+                kept.secret
+                kept = make_box()
+                done && break
+            end
+        end
+        function breaks_outer_after_rebind(done::Bool, own::Mine)
+            env = make_box()
+            @label outer begin
+                while true
+                    env = own
+                    done && break outer
+                end
+            end
+            env.secret
+        end
+        function returns_in_if_branch(flag::Bool, done::Bool, own::Mine)
+            env = make_box()
+            if flag
+                while true
+                    env = own
+                    done && return own
+                end
+            else
+                env = own
+            end
+            env.secret
+        end
+        function rebinds_before_throw(items, own::Mine)
+            env = own
+            try
+                while true
+                    env = make_box()
+                    pop!(items)
+                end
+            catch
+            end
+            env.secret
+        end
+        function always_throws_after_rebind(own::Mine)
+            env = own
+            try
+                while true
+                    env = make_box()
+                    error("stop")
+                end
+            catch
+            end
+            env.secret
+        end
+        function breaks_outer_before_rebind(done::Bool, own::Mine)
+            env = own
+            @label outer begin
+                while true
+                    env = own
+                    done && break outer
+                    env = make_box()
+                end
+            end
+            env.secret
+        end
+        function returns_in_if_branch_then_rebinds(flag::Bool, done::Bool, own::Mine)
+            env = own
+            if flag
+                while true
+                    env = own
+                    done && return own
+                    env = make_box()
+                end
+            else
+                env = own
+            end
+            env.secret
+        end
+        function inner_returns(done::Bool, own::Mine)
+            env = own
+            while true
+                env.secret
+                done && break
+                while true
+                    env = make_box()
+                    return own
+                end
+            end
+        end
+        function read_after_throw_no_try(own::Mine)
+            env = own
+            while true
+                env = make_box()
+                error("stop")
+            end
+            env.secret
+        end
+        function read_after_throw_in_try(items)
+            env = make_box()
+            try
+                while true
+                    pop!(items)
+                end
+            catch
+            end
+            env.secret
+        end
+        function leaves_by_goto(done::Bool, own::Mine)
+            env = own
+            while true
+                env = make_box()
+                done && @goto after
+            end
+            @label after
+            env.secret
+        end
+        function goto_before_rebind(done::Bool, own::Mine)
+            env = make_box()
+            while true
+                done && @goto after
+                env = own
+            end
+            @label after
+            env.secret
+        end
+        function goto_on_second_turn(done::Bool, own::Mine)
+            env = own
+            row = own
+            while true
+                env = row
+                done && @goto after
+                row = make_box()
+            end
+            @label after
+            env.secret
+        end
+        function trailing_in_label(done::Bool, own::Mine)
+            env = make_box()
+            @label outer begin
+                while true
+                    env = own
+                    done && break outer
+                    env = make_box()
+                end
+                nothing
+            end
+            env.secret
+        end
+        function trailing_in_if(flag::Bool, own::Mine)
+            env = own
+            if flag
+                while true
+                    env = make_box()
+                end
+                nothing
+            end
+            env.secret
+        end
+        function wrapped_in_begin(own::Mine)
+            env = own
+            begin
+                while true
+                    env = make_box()
+                end
+            end
+            env.secret
+        end
+        function looping_arms(flag::Bool)
+            env = make_box()
+            if flag
+                while true
+                end
+            else
+                while true
+                end
+            end
+            env.secret
+        end
+        function rebound_before_goto(done::Bool, own::Mine)
+            env = make_box()
+            while true
+                env = own
+                done && @goto after
+            end
+            @label after
+            env.secret
+        end
+        function goto_carries_the_box(done::Bool, far::Bool, own::Mine)
+            env = own
+            while true
+                env = make_box()
+                far && @goto after
+                env = own
+                done && break
+            end
+            env.secret
+            return
+            @label after
+            env.secret
+        end
+        function break_carries_the_box(done::Bool, far::Bool, own::Mine)
+            env = own
+            while true
+                env = own
+                far && @goto after
+                env = make_box()
+                done && break
+            end
+            env.secret
+            return
+            @label after
+            env.secret
+        end
+        function label_fallen_into(done::Bool, own::Mine)
+            env = own
+            while true
+                env = own
+                done && @goto after
+                env = make_box()
+                break
+            end
+            @label after
+            env.secret
+        end
+        function goto_back_past_return(done::Bool, own::Mine)
+            env = make_box()
+            done || @goto forward
+            return
+            @label back
+            env.secret
+            return
+            @label forward
+            env = own
+            @goto back
+        end
+        function goto_back_never_leaves(again::Bool)
+            env = make_box()
+            while true
+                @label retry
+                again && @goto retry
+            end
+            env.secret
+        end
+        function break_after_retry_label(done::Bool, again::Bool, own::Mine)
+            env = own
+            row = own
+            while true
+                @label retry
+                env = row
+                done && break
+                row = make_box()
+                again && @goto retry
+            end
+            env.secret
+        end
+        function jumps_to_shared(done::Bool)
+            global carried = make_box()
+            done && @goto shared
+            @label shared
+        end
+        function has_the_same_labels(own::Mine)
+            global carried = own
+            jump = done -> begin
+                global carried = make_box()
+                done && @goto inner
+                @label inner
+            end
+            @label shared
+            carried.secret
+            @label inner
+            carried.secret
+        end
+        function goto_closes_the_turn(done::Bool, own::Mine)
+            env = own
+            while true
+                @label top
+                env.secret
+                done && break
+                env = make_box()
+                @goto top
+            end
+        end
+        end
+        """,
+    ], "[compat]\njulia = \"1.14\"\n")
+    ctx = case_context(head_pkg)
+    found = ArchCheck.run(ForeignFields(), ctx)
+    rows = sort!([(f.kind, f.symbol, f.line) for f in found])
+    @test rows == [
+        (:foreign_field, "Owner.Box.secret", 31),
+        (:foreign_field, "Owner.Box.secret", 39),
+        (:foreign_field, "Owner.Box.secret", 47),
+        (:foreign_field, "Owner.Box.secret", 99),
+        (:foreign_field, "Owner.Box.secret", 110),
+        (:foreign_field, "Owner.Box.secret", 163),
+        (:foreign_field, "Owner.Box.secret", 172),
+        (:foreign_field, "Owner.Box.secret", 181),
+        (:foreign_field, "Owner.Box.secret", 192),
+        (:foreign_field, "Owner.Box.secret", 256),
+        (:foreign_field, "Owner.Box.secret", 266),
+        (:foreign_field, "Owner.Box.secret", 280),
+        (:foreign_field, "Owner.Box.secret", 311),
+        (:foreign_field, "Owner.Box.secret", 334),
+        (:undeclared_return, "Owner.load_box.secret", 55),
+    ]
+end
+
 @testset "a catch or finally reads what the try had bound, not an inner method's write, and no unreached read" begin
     reach_pkg = load_package("Reached", """
     include("owner/Owner.jl")

@@ -122,6 +122,22 @@ include("writers.jl")
             println(io, line)
         end
     end
+    function bad_loop_write(path::String, rows::Vector{String})
+        target = path
+        while true
+            write(target, "row")
+            target = path * ".part"
+            isempty(rows) && break
+        end
+    end
+    function bad_loop_head_write(path::String, rows::Vector{String})
+        target = nothing
+        while true
+            isnothing(target) || write(target, "row")
+            target = path
+            isempty(rows) && break
+        end
+    end
     function bad_returning_try_write(count::Int, path::String)
         target = count
         try
@@ -130,6 +146,12 @@ include("writers.jl")
         finally
             write(target, "row")
         end
+    end
+    function good_unreached_write(path::String)
+        while true
+        end
+        write("dead.txt", "x")
+        write(path, "x")
     end
     """,
 ])
@@ -148,6 +170,8 @@ include("writers.jl")
         (:Entry, "script_move", "mv"),
         (:FileWritesPkg, "bad_broadcast_write", "write"),
         (:FileWritesPkg, "bad_cp_plain", "cp"),
+        (:FileWritesPkg, "bad_loop_head_write", "write"),
+        (:FileWritesPkg, "bad_loop_write", "write"),
         (:FileWritesPkg, "bad_mktemp", "mktempdir"),
         (:FileWritesPkg, "bad_mv_force", "mv"),
         (:FileWritesPkg, "bad_open", "open"),

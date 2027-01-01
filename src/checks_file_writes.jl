@@ -28,6 +28,7 @@ struct FileWriteWalk{R}
     state::R                                  # typed scope state for resolving paths and callees
     stagers::Set{Symbol}                      # configured stager callee names
     staged_params::Base.IdSet{JS.SyntaxNode}  # declaring nodes of stager callback path parameters
+    reported::Base.IdSet{JS.SyntaxNode}       # calls already reported, which a second walk of a loop body reaches again
     findings::Vector{Finding}                 # collected direct_file_write findings
 end
 
@@ -193,6 +194,8 @@ function fs_open_write_target(walk::FileWriteWalk, call::JS.SyntaxNode)
 end
 
 function record_write_finding!(walk::FileWriteWalk, node::JS.SyntaxNode, op::String, evidence_extra = Pair{Symbol,String}[])
+    node in walk.reported && return
+    push!(walk.reported, node)
     form = enclosing_form(node)
     owner = owner_name(form, "")
     line = source_line(node)
@@ -268,10 +271,10 @@ end
 
 function scan_file_writes(mod::Symbol, path::String, tree::JS.SyntaxNode, scan::FileScan,
                           ns::Union{Module,ScriptNames}, shared::ReadShared, stagers::Set{Symbol})
-    state = ReadState(ns, scan, shared.project, shared.structs, FieldRead[], UndeclaredRead[],
-                      shared.inferred, shared.declared, shared.steps)
+    state = ReadState(ns, scan, shared.project, shared.structs, shared.inferred, shared.declared, shared.steps)
     staged_params = Base.IdSet{JS.SyntaxNode}()
-    walk = FileWriteWalk(mod, path, state, stagers, staged_params, Finding[])
+    reported = Base.IdSet{JS.SyntaxNode}()
+    walk = FileWriteWalk(mod, path, state, stagers, staged_params, reported, Finding[])
     scope = ScopeTypes()
     walk_typed_scope!(walk, scope, tree)
     walk.findings

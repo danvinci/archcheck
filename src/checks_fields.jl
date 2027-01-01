@@ -55,27 +55,35 @@ function walk_tail!(visitor, scope, node)
     end
 end
 
-# A method's writes happen when it is called, so no `try` open around its definition sees them
+# A method's writes happen when it is called, so no `try` around it sees them, and its jumps stay inside it
 function walk_method!(visitor, scope, node)
     state = walk_state(visitor)
     outer_writes = copy(state.try_writes)
+    outer_jumps = copy(state.jumps)
     empty!(state.try_writes)
+    empty!(state.jumps)
     typed = method_types(state, node, scope)
     walk_tail!(visitor, typed, node)
     append!(state.try_writes, outer_writes)
+    empty!(state.jumps)
+    append!(state.jumps, outer_jumps)
     nothing
 end
 
-# A closure's assignments stay inside it, and out of any `try` open around it
+# A closure's assignments and jumps stay inside it, and out of any `try` open around it
 function walk_closure!(visitor, scope, node)
     state = walk_state(visitor)
     outer_writes = copy(state.try_writes)
+    outer_jumps = copy(state.jumps)
     empty!(state.try_writes)
+    empty!(state.jumps)
     children = child_nodes(node)
     inner = copy(scope)
     bind_closure_params!(state, inner, children[1])
     walk_typed_scope!(visitor, inner, children[2])
     append!(state.try_writes, outer_writes)
+    empty!(state.jumps)
+    append!(state.jumps, outer_jumps)
     nothing
 end
 
@@ -182,21 +190,15 @@ function bind_target!(visitor, scope, target, @nospecialize(source))
     walk_typed_scope!(visitor, scope, target)
 end
 
+# A body walked twice reaches a read twice, so the read's site joins what each walk types
 function record_read!(state, scope, node)
-    children = child_nodes(node)
-    receiver = first(children)
-    member = last(children)
+    receiver = first(child_nodes(node))
     outcome = receiver_type(state, scope, receiver)
     isnothing(outcome) && return
-    line = source_line(node)
-    written = JS.sourcetext(receiver)
-    typed = typed_part(outcome)
-    isnothing(typed) || push!(state.reads, FieldRead(typed, member.val, line, written))
-    text = String(written)
-    for call in undeclared_calls(outcome)
-        read = UndeclaredRead(call.callee, call.methods, member.val, line, text)
-        push!(state.undeclared, read)
-    end
+    held = get(state.outcomes, node, nothing)
+    isnothing(held) && push!(state.sites, node)
+    state.outcomes[node] = joined_outcome(held, outcome)
+    nothing
 end
 
 function walk_field!(state, scope, node)
@@ -213,19 +215,48 @@ function walk_children!(visitor, scope, node)
     end
 end
 
+# The label a `break` or `continue` names; `_` and none name the innermost loop or block
+function jump_label(node)
+    children = child_nodes(node)
+    written = child_count(children) == 0 ? nothing : node_symbol(first(children))
+    (isnothing(written) || written === :_) ? NO_LABEL : written
+end
+
+# Whether a `break` under `node` may leave the loop labelled `label`
+function may_leave_loop(node, label::Symbol, is_nested::Bool)
+    kind = JS.kind(node)
+    if kind == K"break"
+        written = jump_label(node)
+        written === NO_LABEL && return !is_nested
+        return written === label
+    end
+    children = child_nodes(node)
+    isnothing(children) && return false
+    (kind == K"quote" || kind == K"->" || kind == K"do" || is_method_form(node)) && return false
+    # A nested loop or unnamed `@label` block takes the breaks that name nothing
+    takes_unnamed = kind == K"for" || kind == K"while"
+    if kind == K"macrocall" && is_label_call(node)
+        takes_unnamed = label_form(node).label === NO_LABEL
+    end
+    for child in children
+        may_leave_loop(child, label, is_nested || takes_unnamed) && return true
+    end
+    false
+end
+
 # Visit each statement of a block that some path reaches; returns whether a path falls through the block's end
 function visit_reached!(visit::F, block) where {F}
     statements = child_nodes(block)
     isnothing(statements) && return true
     is_open = true
     for statement in statements
+        is_fallen_into = is_open
         if !is_open && JS.kind(statement) == K"macrocall" && is_label_call(statement)
             # A `@goto` reaches a bare `@label name` even where the statement before it never falls through
-            parts = child_nodes(statement)
-            is_open = length(parts) == 2 && !isnothing(node_symbol(last(parts)))
+            is_open = !isnothing(label_form(statement).target)
         end
         is_open || continue
-        visit(statement)
+        visit(statement, is_fallen_into)
         is_open = !always_exits(statement)
     end
     is_open
@@ -239,10 +270,11 @@ function clause_block(node, kind)
     nothing
 end
 
-# Whether `node` leaves no way to fall through: a return, a throw, a loop jump or a closed `try`
+# Whether `node` leaves no way to fall through: a return, a throw, a jump, a closed `try` or an unbroken loop
 function always_exits(node::JS.SyntaxNode)
     kind = JS.kind(node)
     (kind == K"return" || kind == K"break" || kind == K"continue") && return true
+    kind == K"macrocall" && macro_call_name(node) === Symbol("@goto") && return true
     if kind == K"call"
         naming = called_name(node)
         isnothing(naming) && return false
@@ -265,7 +297,18 @@ function always_exits(node::JS.SyntaxNode)
         child_count(children) >= 3 || return false
         return always_exits(children[2]) && always_exits(children[3])
     end
-    false
+    # A `while true`, bare or under `@label`, with no `break` of its own has nothing that falls through it
+    label = NO_LABEL
+    loop = node
+    if kind == K"macrocall" && is_label_call(node)
+        named = label_form(node)
+        label = named.label
+        loop = named.form
+    end
+    JS.kind(loop) == K"while" || return false
+    parts = child_nodes(loop)
+    first(parts).val === true || return false
+    !may_leave_loop(last(parts), label, false)
 end
 
 # Merge live branch arms into `scope`, preserving every arm's binding lazily via `Union` or `BranchStep`
@@ -334,27 +377,65 @@ function walk_short_circuit!(visitor, scope, node)
     join_branch_scopes!(scope, arms)
 end
 
-# Take the jumps written since `walked_from` that `is_target` accepts; the others stay for an enclosing form
-function take_jumps!(is_target, jumps::Vector{PendingJump{ScopeTypes}}, walked_from::Int)
+# Take the `break`s and `continue`s written since `walked_from` that name one of `targets`; other jumps stay
+function take_jumps!(jumps::Vector{PendingJump{ScopeTypes}}, walked_from::Int, targets)
     first_written = walked_from + 1
     written = jumps[first_written:end]
     resize!(jumps, walked_from)
     taken = PendingJump{ScopeTypes}[]
     for jump in written
-        destination = is_target(jump) ? taken : jumps
+        is_taken = jump.kind != JUMP_GOTO && jump.label in targets
+        destination = is_taken ? taken : jumps
         push!(destination, jump)
     end
     taken
 end
 
-# A `while true` runs at least once, so entry does not exit it; body-end still feeds a later turn unless the body exits
+# One turn of a `while true` body from `incoming`: the bindings where it ends, breaks and continues
+function walk_turn!(visitor, incoming::ScopeTypes, body, label::Symbol)
+    jumps = walk_state(visitor).jumps
+    walked_from = length(jumps)
+    ending = copy(incoming)
+    walk_typed_scope!(visitor, ending, body)
+    # The jumps that leave or restart this loop name it or name none
+    taken = take_jumps!(jumps, walked_from, (NO_LABEL, label))
+    breaks = ScopeTypes[jump.scope for jump in taken if jump.kind == JUMP_BREAK]
+    continues = ScopeTypes[jump.scope for jump in taken if jump.kind == JUMP_CONTINUE]
+    pending = @view jumps[(walked_from + 1):end]
+    has_goto = any(jump -> jump.kind == JUMP_GOTO, pending)
+    (; ending, breaks, continues, has_goto)
+end
+
+# A `while true` leaves by its `break`s, and a second turn reads what the first carries back
+function walk_endless!(visitor, scope, body, label::Symbol)
+    entry_scope = copy(scope)
+    first_turn = walk_turn!(visitor, entry_scope, body, label)
+    carried = copy(first_turn.continues)
+    always_exits(body) || push!(carried, first_turn.ending)
+    arms = ScopeTypes[entry_scope; carried]
+    head = join_branch_scopes!(copy(entry_scope), arms)
+    # A name declared inside the body is a new local on every turn
+    for key in collect(keys(head))
+        key isa JS.SyntaxNode && node_inside(key, body) && delete!(head, key)
+    end
+    breaks = first_turn.breaks
+    is_widened = any(pair -> get(entry_scope, pair.first, nothing) !== pair.second, head)
+    # A `@goto` back into the body brings bindings that only a second turn reads at its label
+    if is_widened || first_turn.has_goto
+        second_turn = walk_turn!(visitor, head, body, label)
+        append!(breaks, second_turn.breaks)
+    end
+    join_branch_scopes!(scope, breaks)
+end
+
+# A `for` or a conditional `while` is walked once and may run no turn, unlike a `while true`
 function walk_loop!(visitor, scope, node, label::Symbol)
     children = child_nodes(node)
     body = last(children)
+    is_while = JS.kind(node) == K"while"
+    is_while && first(children).val === true && return walk_endless!(visitor, scope, body, label)
     jumps = walk_state(visitor).jumps
     walked_from = length(jumps)
-    is_while = JS.kind(node) == K"while"
-    is_endless = is_while && first(children).val === true
     if is_while
         walk_typed_scope!(visitor, scope, first(children))
         entry_scope = copy(scope)
@@ -363,9 +444,9 @@ function walk_loop!(visitor, scope, node, label::Symbol)
         entry_scope = copy(scope)
         walk_for!(visitor, scope, node)
     end
-    taken = take_jumps!(jump -> jump.label === NO_LABEL || jump.label === label, jumps, walked_from)
+    taken = take_jumps!(jumps, walked_from, (NO_LABEL, label))
     arms = ScopeTypes[jump.scope for jump in taken]
-    is_endless || push!(arms, entry_scope)
+    push!(arms, entry_scope)
     end_scope = copy(scope)
     always_exits(body) || push!(arms, end_scope)
     join_branch_scopes!(scope, arms)
@@ -376,7 +457,7 @@ function walk_labelled_block!(visitor, scope, block, label::Symbol)
     jumps = walk_state(visitor).jumps
     walked_from = length(jumps)
     walk_typed_scope!(visitor, scope, block)
-    taken = take_jumps!(jump -> jump.label === label, jumps, walked_from)
+    taken = take_jumps!(jumps, walked_from, (label,))
     isempty(taken) && return
     arms = ScopeTypes[jump.scope for jump in taken]
     end_scope = copy(scope)
@@ -391,24 +472,42 @@ function is_label_call(node)
     named_symbol(name_node) === Symbol("@label")
 end
 
-# `@label` wraps a loop or a block, under a name when it has two arguments
-function walk_label!(visitor, scope, node)
+# `@label` wraps a loop or a block, under a name when it has two arguments; a bare one is a `@goto` target
+function label_form(node)
     children = child_nodes(node)
-    form = last(children)
     written = length(children) == 3 ? node_symbol(children[2]) : nothing
     label = isnothing(written) ? NO_LABEL : written
-    kind = JS.kind(form)
-    (kind == K"for" || kind == K"while") && return walk_loop!(visitor, scope, form, label)
-    walk_labelled_block!(visitor, scope, form, label)
+    form = last(children)
+    target = length(children) == 2 ? node_symbol(form) : nothing
+    (; label, target, form)
 end
 
-# A `break` or `continue` keeps its scope for the loop or block it targets; `_` names the innermost one
+function walk_label!(visitor, scope, node)
+    named = label_form(node)
+    kind = JS.kind(named.form)
+    (kind == K"for" || kind == K"while") && return walk_loop!(visitor, scope, named.form, named.label)
+    isnothing(named.target) && return walk_labelled_block!(visitor, scope, named.form, named.label)
+    # Each `@goto` stays pending, because removing one shifts the positions that open loops count jumps from
+    arms = ScopeTypes[copy(scope)]
+    for jump in walk_state(visitor).jumps
+        jump.kind == JUMP_GOTO && jump.label === named.target && push!(arms, jump.scope)
+    end
+    join_branch_scopes!(scope, arms)
+end
+
+# A jump keeps its scope for its target; `_` names the innermost loop or block
 function walk_jump!(visitor, scope, node)
-    walk_children!(visitor, scope, node)
-    children = child_nodes(node)
-    written = child_count(children) == 0 ? nothing : node_symbol(first(children))
-    label = (isnothing(written) || written === :_) ? NO_LABEL : written
-    jump = PendingJump(label, copy(scope))
+    kind = JS.kind(node)
+    if kind == K"macrocall"
+        label = node_symbol(last(child_nodes(node)))
+        isnothing(label) && return
+        jump_kind = JUMP_GOTO
+    else
+        walk_children!(visitor, scope, node)
+        label = jump_label(node)
+        jump_kind = kind == K"break" ? JUMP_BREAK : JUMP_CONTINUE
+    end
+    jump = PendingJump(label, jump_kind, copy(scope))
     push!(walk_state(visitor).jumps, jump)
     nothing
 end
@@ -467,7 +566,13 @@ function walk_typed_scope!(visitor, scope, node)
     isnothing(children) && return
     kind == K"quote" && return
     # A statement no path reaches holds no read and no write
-    kind == K"block" && return visit_reached!(statement -> walk_typed_scope!(visitor, scope, statement), node)
+    if kind == K"block"
+        return visit_reached!(node) do statement, is_fallen_into
+            # A label only a `@goto` reaches holds what the `@goto`s carry
+            is_fallen_into || empty!(scope)
+            walk_typed_scope!(visitor, scope, statement)
+        end
+    end
     kind == K"try" && return walk_try!(visitor, scope, node)
     is_method_form(node) && return walk_method!(visitor, scope, node)
     if (kind == K"->" || kind == K"do") && length(children) >= 2
@@ -483,6 +588,9 @@ function walk_typed_scope!(visitor, scope, node)
         return walk_loop!(visitor, scope, node, NO_LABEL)
     end
     kind == K"macrocall" && is_label_call(node) && return walk_label!(visitor, scope, node)
+    if kind == K"macrocall" && macro_call_name(node) === Symbol("@goto") && length(children) == 2
+        return walk_jump!(visitor, scope, node)
+    end
     if kind == K"generator" && length(children) >= 2
         return walk_generator!(visitor, scope, node)
     end
@@ -510,10 +618,26 @@ function field_reads(
     declared::Lockable{DeclaredTypes},
     steps::Lockable{IterateSteps},
 )
-    state = ReadState(mod, scan, project, structs, FieldRead[], UndeclaredRead[], inferred, declared, steps)
+    state = ReadState(mod, scan, project, structs, inferred, declared, steps)
     scope = ScopeTypes()
     walk_typed_scope!(state, scope, tree)
-    state
+    reads = FieldRead[]
+    undeclared = UndeclaredRead[]
+    for site in state.sites
+        outcome = state.outcomes[site]
+        children = child_nodes(site)
+        member = last(children).val
+        line = source_line(site)
+        written = JS.sourcetext(first(children))
+        typed = typed_part(outcome)
+        isnothing(typed) || push!(reads, FieldRead(typed, member, line, written))
+        text = String(written)
+        for call in undeclared_calls(outcome)
+            read = UndeclaredRead(call.callee, call.methods, member, line, text)
+            push!(undeclared, read)
+        end
+    end
+    (; reads, undeclared)
 end
 
 # A field S's docstring documents. Julia records field docstrings under `:fields` only when S has its own docstring.
@@ -661,12 +785,12 @@ function declares_member_field(@nospecialize(member), field::Symbol)
     !isabstracttype(struct_type) && hasfield(struct_type, field)
 end
 
-# Collect foreign-field and undeclared-return findings from one walked `ReadState`
-function collect_foreign_findings!(found::Vector{Finding}, mod::Symbol, path::String, state, shared::ReadShared)
-    for access in state.undeclared
+# Collect foreign-field and undeclared-return findings from one tree's reads
+function collect_foreign_findings!(found::Vector{Finding}, mod::Symbol, path::String, walked, shared::ReadShared)
+    for access in walked.undeclared
         push!(found, undeclared_finding(mod, path, access, shared.recorded))
     end
-    for access in state.reads
+    for access in walked.reads
         members = union_members(access.type)
         has_declaring = length(members) > 1 && any(member -> declares_member_field(member, access.field), members)
         for member in members
@@ -696,9 +820,9 @@ function foreign_fields_unit(file::FileNode, shared::ReadShared)
     M = get(shared.by_key, file.mod, nothing)
     isnothing(M) && return found
     has_foreign_structs(shared.structs, file.mod, shared.key_of) || return found
-    state = field_reads(file.tree, file.scan, M, shared.project, shared.structs, shared.inferred, shared.declared,
-                        shared.steps)
-    collect_foreign_findings!(found, file.mod, file.path, state, shared)
+    walked = field_reads(file.tree, file.scan, M, shared.project, shared.structs, shared.inferred, shared.declared,
+                         shared.steps)
+    collect_foreign_findings!(found, file.mod, file.path, walked, shared)
 end
 
 # One entry script's foreign reads and undeclared-return reads, in its script namespace
@@ -706,9 +830,9 @@ function foreign_fields_unit(entry::EntryCode, shared::ReadShared)
     found = Finding[]
     isempty(shared.structs) && return found
     path = entry_relpath(shared.recorded.repo, entry.path)
-    state = field_reads(entry.tree, entry.scan, entry.names, shared.project, shared.structs, shared.inferred,
-                        shared.declared, shared.steps)
-    collect_foreign_findings!(found, entry.owner, path, state, shared)
+    walked = field_reads(entry.tree, entry.scan, entry.names, shared.project, shared.structs, shared.inferred,
+                         shared.declared, shared.steps)
+    collect_foreign_findings!(found, entry.owner, path, walked, shared)
 end
 
 # Each file and configured script read on its own task, sharing caches behind locks and one specialization
