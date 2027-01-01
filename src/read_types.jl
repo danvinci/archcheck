@@ -701,7 +701,11 @@ function resolve_method_return(method::Method, @nospecialize(fn), project::Set{M
 end
 
 # Matching methods of a package callable without creating specializations in Julia's dispatch cache
-function package_matching_methods(@nospecialize(fn), @nospecialize(positional_sig), require_kw::Bool)
+Base.@nospecializeinfer function package_matching_methods(
+    @nospecialize(fn),
+    @nospecialize(positional_sig),
+    require_kw::Bool,
+)
     sig_params = signature_types(positional_sig)
     fn_type = Core.Typeof(fn)
     full_sig = Tuple{fn_type, sig_params...}
@@ -712,11 +716,21 @@ function package_matching_methods(@nospecialize(fn), @nospecialize(positional_si
         push!(candidates, method)
     end
     length(candidates) <= 1 && return candidates
-    covering = Method[method for method in candidates if full_sig <: method.sig]
+    # Plain loops: a closure over `full_sig` would compile once for each signature type
+    covering = Method[]
+    for method in candidates
+        full_sig <: method.sig && push!(covering, method)
+    end
     isempty(covering) && return candidates
     kept = Method[]
     for method in candidates
-        is_shadowed = any(more -> more !== method && is_more_specific(more.sig, method.sig), covering)
+        is_shadowed = false
+        for more in covering
+            if more !== method && is_more_specific(more.sig, method.sig)
+                is_shadowed = true
+                break
+            end
+        end
         is_shadowed || push!(kept, method)
     end
     kept
