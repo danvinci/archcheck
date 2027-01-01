@@ -1,6 +1,6 @@
 # A parameterized check a package configures: who may reference a name.
 
-"""Configured through `gate(...; checks)` with guarded names or resolved objects, the definitions allowed to reference them, directories to skip, and optional indexed `dirs` beyond src/. A reference from any other definition is a finding, cited at its first such reference, and so is one in load-time code outside every definition; an allowed definition that references none of the guarded callees is a stale allowance"""
+"""Configured through `gate(...; checks)` with guarded names or resolved objects, the definitions allowed to reference them, directories to skip, and optional indexed `dirs` beyond src/. A reference from any other definition is a finding, cited at its first such reference, and so is one in load-time code outside every definition; type annotations in method signatures and type definitions stay uncounted, and an allowed definition that references none of the guarded callees is a stale allowance"""
 struct CallerAllowlist{C<:Tuple, A<:NTuple{M,Tuple{String,Symbol}} where M, E<:NTuple{K,String} where K} <: Check
     callees::C            # symbol names or resolved objects a body may reference only from an allowed def
     allowed::A            # (repo-relative path, def name) pairs that may reference them
@@ -109,7 +109,7 @@ end
 function definition_reads(scan::FileScan, home, symbol_names::Set{Symbol}, object_targets::Base.IdSet{Any})
     found = Dict{Symbol,Dict{Symbol,Int}}()
     for read in scan.reads
-        read.in_signature && continue
+        (read.in_signature || read.in_type_annotation) && continue
         is_local_read(read) && continue
         isnothing(read.def) && continue
         matches_guarded_read(read, home, symbol_names, object_targets) || continue

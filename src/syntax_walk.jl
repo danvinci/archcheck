@@ -49,11 +49,12 @@ struct ScanScope
     discarded::Bool                         # this node's value is discarded
     method::Union{Nothing,JS.SyntaxNode}    # outermost method, macro or closure form around the node
     in_signature::Bool                      # the node sits in a signature's annotations, run where the method is defined
+    in_type_annotation::Bool                # the node sits in a type definition's head or field type, outside calls
 end
 
 # A scope at the top of a walk: no locals, no loop, no method around it.
 function opening_scope(target, depth, site)
-    ScanScope(target, Bindings(), depth, 0, site, false, nothing, false)
+    ScanScope(target, Bindings(), depth, 0, site, false, nothing, false, false)
 end
 
 is_type_form(kind) = kind == K"struct" || kind == K"abstract" || kind == K"primitive"
@@ -109,14 +110,15 @@ end
 # The scope inside a method form: the outermost form stays the method every read inside it belongs to.
 function retarget(scope::ScanScope, target, bound, form)
     method = isnothing(scope.method) ? form : scope.method
-    ScanScope(target, bound, scope.depth + 1, scope.loop_depth, scope.site, false, method, scope.in_signature)
+    ScanScope(target, bound, scope.depth + 1, scope.loop_depth, scope.site, false, method, scope.in_signature, false)
 end
 
 function entered_scope(walk, scope, node, index, depth, fn_depth)
     bound = child_locals(node, index, scope.bound)
     open_bindings!(walk, scope.bound, bound, scope)
     discarded = child_discarded(node, index, scope.discarded)
-    ScanScope(scope.target, bound, fn_depth, depth, scope.site, discarded, scope.method, scope.in_signature)
+    ScanScope(scope.target, bound, fn_depth, depth, scope.site, discarded, scope.method, scope.in_signature,
+              scope.in_type_annotation)
 end
 
 function entered_scope(walk, scope, node, index)
@@ -124,11 +126,22 @@ function entered_scope(walk, scope, node, index)
 end
 
 function read_scope(scope, bound)
-    ScanScope(scope.target, bound, scope.depth, scope.loop_depth, scope.site, false, scope.method, scope.in_signature)
+    ScanScope(scope.target, bound, scope.depth, scope.loop_depth, scope.site, false, scope.method, scope.in_signature,
+              scope.in_type_annotation)
 end
 
 function signature_scope(scope, bound)
-    ScanScope(scope.target, bound, scope.depth, scope.loop_depth, scope.site, false, scope.method, true)
+    ScanScope(scope.target, bound, scope.depth, scope.loop_depth, scope.site, false, scope.method, true, false)
+end
+
+function type_annotation_scope(scope, bound)
+    ScanScope(scope.target, bound, scope.depth, scope.loop_depth, scope.site, false, scope.method, scope.in_signature,
+              true)
+end
+
+function executable_scope(scope)
+    ScanScope(scope.target, scope.bound, scope.depth, scope.loop_depth, scope.site, false, scope.method,
+              scope.in_signature, false)
 end
 
 function walk_iteration!(scan, node::JS.SyntaxNode, scope)
@@ -365,7 +378,7 @@ function method_scope(walk::CodeWalk, scope, node, children)
     receiver = callable_receiver(signature)
     bound = isnothing(receiver) ? scope.bound : Bindings()
     method = isnothing(scope.method) ? node : scope.method
-    ScanScope(owner, bound, scope.depth + 1, 0, site, false, method, scope.in_signature)
+    ScanScope(owner, bound, scope.depth + 1, 0, site, false, method, scope.in_signature, false)
 end
 
 function scope_method!(walk::CodeWalk, node, scope)
@@ -382,7 +395,63 @@ function scope_method!(walk::CodeWalk, node, scope)
     absorb_method!(walk, signature, body, inner)
 end
 
-# A type definition: at the top it records the type and files its supertype, field and constructor reads under it.
+function is_atomic_field(node)
+    JS.kind(node) == K"macrocall" || return false
+    children = child_nodes(node)
+    child_count(children) >= 2 || return false
+    head = children[1]
+    if JS.kind(head) == K"."
+        dot_parts = child_nodes(head)
+        child_count(dot_parts) == 2 || return false
+        head = dot_parts[2]
+    end
+    JS.kind(head) == K"macro_name" || return false
+    parts = child_nodes(head)
+    child_count(parts) > 0 && parts[1].val === :atomic
+end
+
+# One statement of a struct block: field type annotations sit in declaration scope, defaults and constructors do not
+function walk_struct_member!(walk::CodeWalk, node, inner, noted)
+    is_method_form(node) && return walk_scoped!(walk, node, inner)
+    kind = JS.kind(node)
+    children = child_nodes(node)
+    if kind == K"doc" && child_count(children) >= 2
+        for index in 1:(length(children) - 1)
+            walk_scoped!(walk, children[index], inner)
+        end
+        subject = last(children)
+        subject_kind = JS.kind(subject)
+        is_field = subject_kind == K"::" || subject_kind == K"const" || is_atomic_field(subject) ||
+                   (subject_kind == K"=" && !is_method_form(subject))
+        is_field && return walk_struct_member!(walk, subject, inner, noted)
+        return scope_documented!(walk, subject, inner)
+    end
+    if is_atomic_field(node)
+        walk_scoped!(walk, children[1], inner)
+        for child in children[2:end]
+            walk_struct_member!(walk, child, inner, noted)
+        end
+        return
+    end
+    if kind == K"const" && !isnothing(children)
+        for child in children
+            walk_struct_member!(walk, child, inner, noted)
+        end
+        return
+    end
+    if kind == K"=" && child_count(children) >= 2
+        walk_struct_member!(walk, children[1], inner, noted)
+        walk_scoped!(walk, children[2], inner)
+        return
+    end
+    if kind == K"::"
+        walk_scoped!(walk, node, noted)
+        return
+    end
+    walk_scoped!(walk, node, inner)
+end
+
+# A type definition: at the top it records the type and files its reads under it, with head and field types in signature scope
 function scope_type!(walk::CodeWalk, node, scope)
     children = child_nodes(node)
     child_count(children) == 0 && return
@@ -396,9 +465,20 @@ function scope_type!(walk::CodeWalk, node, scope)
         target = name
     end
     inner = ScanScope(target, scope.bound, scope.depth + 1, scope.loop_depth, scope.site, false, scope.method,
-                      scope.in_signature)
-    for child in children
-        walk_scoped!(walk, child, inner)
+                      scope.in_signature, false)
+    noted = type_annotation_scope(inner, inner.bound)
+    walk_scoped!(walk, children[1], noted)
+    is_struct = JS.kind(node) == K"struct"
+    for child in children[2:end]
+        if is_struct && JS.kind(child) == K"block"
+            members = child_nodes(child)
+            isnothing(members) && continue
+            for member in members
+                walk_struct_member!(walk, member, inner, noted)
+            end
+        else
+            walk_scoped!(walk, child, inner)
+        end
     end
 end
 
@@ -524,11 +604,12 @@ end
 function scope_call!(scan, node, scope)
     kind = JS.kind(node)
     is_call = kind == K"call" || kind == K"dotcall"
-    if is_call && !scope.in_signature
-        record_call!(scan, node, scope)
+    call_scope = is_call && scope.in_type_annotation ? executable_scope(scope) : scope
+    if is_call && !call_scope.in_signature
+        record_call!(scan, node, call_scope)
     end
-    note_free_name!(scan, node, scope)
-    arguments = read_scope(scope, scope.bound)
+    note_free_name!(scan, node, call_scope)
+    arguments = read_scope(call_scope, call_scope.bound)
     walk_value_children!(child -> walk_scoped!(scan, child, arguments), node)
 end
 

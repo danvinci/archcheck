@@ -195,3 +195,91 @@ end
     @test isempty(filter(f -> f.kind === :stale_allowance, found))
     @test_throws ArgumentError ArchCheck.run(CallerAllowlist((:parentmodule,), (); dirs = ["missing"]), ctx)
 end
+
+const TYPE_ANNOTATIONS = load_package("TypeAnnotations", """
+module Inner
+struct Held
+    v::Int
+end
+end
+abstract type Super{T} end
+struct Guarded
+    v::Int
+end
+struct ParamGuarded{T}
+    v::T
+end
+struct Holder
+    x::Guarded
+end
+struct ParamHolder
+    xs::Vector{Guarded}
+    opt::Union{Nothing,Guarded}
+    qual::Inner.Held
+end
+mutable struct MutHolder
+    const x::Guarded
+    "documented field"
+    y::Vector{Guarded}
+    @atomic z::Guarded
+    "documented atomic field"
+    @atomic w::Vector{Guarded}
+end
+struct BoundedHolder{T<:Guarded} <: Super{Guarded}
+    x::T
+end
+abstract type SubAbstract <: Super{Guarded} end
+struct CtorTaker
+    x::Guarded
+    CtorTaker(x::Guarded) = new(x)
+end
+struct CtorCaller
+    x::Guarded
+    CtorCaller(n::Int) = new(Guarded(n))
+end
+Base.@kwdef struct KwSafe
+    x::Union{Nothing,Guarded} = nothing
+end
+Base.@kwdef struct KwDefault
+    x::Guarded = Guarded(1)
+end
+make_type() = Int
+make_pair() = (; a = 1, b = 2)
+struct CallFieldType
+    x::make_type()
+end
+struct TypeofFieldType
+    f::typeof(make_pair)
+end
+make_guarded(n) = Guarded(n)
+make_param(n) = ParamGuarded{Int}(n)
+pass_type() = nameof(Guarded)
+""")
+
+@testset "CallerAllowlist ignores type annotations on type definitions while flagging real calls and values" begin
+    ctx = case_context(TYPE_ANNOTATIONS)
+    pkg = TYPE_ANNOTATIONS.pkg
+    check = CallerAllowlist((:Guarded, :ParamGuarded, pkg.Inner.Held, :make_type, :make_pair), ())
+    found = ArchCheck.run(check, ctx)
+    rows = evidence_rows(found, :references)
+    @test rows == [
+        (:unlisted_caller, "CallFieldType", "make_type"),
+        (:unlisted_caller, "CtorCaller", "Guarded"),
+        (:unlisted_caller, "KwDefault", "Guarded"),
+        (:unlisted_caller, "TypeofFieldType", "make_pair"),
+        (:unlisted_caller, "make_guarded", "Guarded"),
+        (:unlisted_caller, "make_param", "ParamGuarded"),
+        (:unlisted_caller, "pass_type", "Guarded"),
+    ]
+    spine = joinpath(TYPE_ANNOTATIONS.src, "TypeAnnotations.jl")
+    lines = readlines(spine)
+    ctor = only(f for f in found if f.symbol == "CtorCaller")
+    @test occursin("new(Guarded(n))", lines[ctor.line])
+    kw = only(f for f in found if f.symbol == "KwDefault")
+    @test occursin("= Guarded(1)", lines[kw.line])
+    stale_check = CallerAllowlist((:Guarded,), (("src/TypeAnnotations.jl", :Holder),))
+    stale = only(f for f in ArchCheck.run(stale_check, ctx) if f.kind === :stale_allowance)
+    @test stale.symbol == "Holder"
+    dead = [f.symbol for f in ArchCheck.run(DeadCode(), ctx)]
+    @test !("make_type" in dead) && !("make_pair" in dead)
+end
