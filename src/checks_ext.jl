@@ -87,3 +87,60 @@ function run(@nospecialize(check::ZeroAllocs), ctx)
         run_zero_allocs(Val(:ArchCheckAllocCheckExt), entries_plain, check.ignore_throw, ctx.index.repo)
     end
 end
+
+const JET_CALL_MODES = (:basic, :sound, :typo)
+
+"""Configured through `gate(...; checks)` with a corpus of concrete calls; requires `JET` to be loaded. Flags each inference error reported by `JET.report_call` under `mode` (`:basic`, `:sound`, or `:typo`) and `target_modules` (defaulting to the checked package module)"""
+struct JETCalls{E} <: Check
+    entries::Vector{E}                             # corpus calls, each one specialization
+    mode::Symbol                                   # JET analyzer mode: :basic, :sound, or :typo
+    target_modules::Union{Nothing,Vector{Module}}  # module filter passed to JET; nothing scopes to the package
+
+    function JETCalls{E}(
+        entries::Vector{E},
+        mode::Symbol,
+        target_modules::Union{Nothing,Vector{Module}},
+    ) where {E}
+        mode in JET_CALL_MODES || throw(ArgumentError(
+            "JETCalls mode must be one of :basic, :sound, or :typo, got $mode"))
+        copied_modules = isnothing(target_modules) ? nothing : copy(target_modules)
+        new{E}(entries, mode, copied_modules)
+    end
+end
+
+function JETCalls(
+    entries::Vector{E},
+    mode::Symbol,
+    target_modules::Union{Nothing,Vector{Module}},
+) where {E}
+    JETCalls{E}(entries, mode, target_modules)
+end
+
+function JETCalls(
+    @nospecialize(entries);
+    mode::Symbol = :basic,
+    target_modules::Union{Nothing,Vector{Module}} = nothing,
+)
+    converted = ext_entries(entries, :JETCalls)
+    JETCalls(converted, mode, target_modules)
+end
+
+function JETCalls(;
+    mode::Symbol = :basic,
+    target_modules::Union{Nothing,Vector{Module}} = nothing,
+)
+    JETCalls(OptEntry[]; mode, target_modules)
+end
+
+kinds(::JETCalls) = (:jet_call_error => :advisory,)
+
+"""Port function implemented by `ArchCheckJETExt` to run `JET.report_call` over plain `(f, argtypes)` entries and return raw site tuples"""
+function run_jet_calls end
+
+function run(@nospecialize(check::JETCalls), ctx)
+    ext_findings(:ArchCheckJETExt,
+                 "JETCalls requires JET to be loaded (run `using JET`)",
+                 :jet_call_error, check.entries, ctx) do entries_plain
+        run_jet_calls(Val(:ArchCheckJETExt), entries_plain, check.mode, check.target_modules, ctx.root)
+    end
+end

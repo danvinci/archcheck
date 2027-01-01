@@ -21,6 +21,7 @@ const NOT_APPLICABLE = (
     (WrittenAny, "ArchCheck inspects arbitrary loaded Julia types and lowered CodeInfo arrays, which require Any"),
     (StringPayloads, "ArchCheck indexes parsed files and sites by repo-relative path strings"),
     (ZeroAllocs, "requires optional weakdep AllocCheck, which is not loaded in core Pkg.test()"),
+    (JETCalls, "requires optional weakdep JET, which is not loaded in core Pkg.test()"),
 )
 
 function exhibit_workload()
@@ -214,6 +215,19 @@ const READ_INTERNALS = (
     "test/values/self_check_tests.jl" => (Base => (:unwrap_unionall,), Base.Docs => (:Binding, :meta)),
 )
 
+# Extension internals loaded into this process are allowed only for the extension file that reads them
+function read_internals()
+    allowances = Any[READ_INTERNALS...]
+    jet_ext = Base.get_extension(ArchCheck, :ArchCheckJETExt)
+    if !isnothing(jet_ext)
+        jet = getfield(jet_ext, :JET)
+        if getfield(jet, :JET_AVAILABLE)
+            push!(allowances, "ext/ArchCheckJETExt.jl" => (jet => (:get_reports, :JETInterface),))
+        end
+    end
+    Tuple(allowances)
+end
+
 # A type or callable the scan reads off the analysed code can be any value, so the structs holding one stay open
 const OPEN_TYPE_FIELDS = (
     ("src/read_types.jl", :IteratedStep, :source),
@@ -250,7 +264,9 @@ function static_checks()
         check isa AbstractFields && continue
         push!(active, check)
     end
-    push!(active, ReachesInternal(allowed = READ_INTERNALS))
+    internals = read_internals()
+    reaches_check = ReachesInternal(allowed = internals)
+    push!(active, reaches_check)
     push!(active, AbstractFields(allowed = OPEN_TYPE_FIELDS))
     push!(active, parse_sites())
     push!(active, inference_sites())

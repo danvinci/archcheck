@@ -91,7 +91,7 @@ export ReachesInternal, DeclaredModules, DeclaredExtensions, ImportedNames
 export ForeignFields, BoxedCaptures, UnusedBindings, AbstractFields, TypeBranches, StorageOverloads, ExpressionClones
 export OneProducer, CacheKeys, CachedCalls, DerivedReaders
 export CallerAllowlist, Independent, ReaderSet, InferredCalls, OptAnalysis, OptEntry
-export ZeroAllocs
+export ZeroAllocs, JETCalls
 export UnreachedMethods, UnreadWaits, UntypedTaskResults, UntypedParses, UntypedInvokelatest
 export UntypedNospecializeCalls, ClosureArguments
 export SpecializationBudget, ClosureNamedTuples, UnionTupleSignatures
@@ -106,7 +106,7 @@ export Derived, PriorRun
 export SourceIndex, FileNode, FileScan, MethodSite, CallSite, MethodGraph
 export Observation
 public gate, run, kinds, phase, CHECKS
-public run_zero_allocs
+public run_zero_allocs, run_jet_calls
 
 include("precompile.jl")   # last: it gates the finished module
 
