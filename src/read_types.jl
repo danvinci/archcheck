@@ -1,69 +1,5 @@
 # The type a receiver expression has: an annotation, a field chain, a package struct or declared return, or an inferred outside call
 
-# Whether `vars` holds this type variable by identity
-function contains_typevar(vars, var)
-    for seen in vars
-        seen === var && return true
-    end
-    false
-end
-
-# Free type variables of a receiver type, skipping any an enclosing union-all binds
-function collect_free_typevars!(found, bound, @nospecialize(receiver_type::TypeVar))
-    contains_typevar(bound, receiver_type) && return
-    contains_typevar(found, receiver_type) && return
-    push!(found, receiver_type)
-    nothing
-end
-
-function collect_free_typevars!(found, bound, @nospecialize(receiver_type::Union))
-    collect_free_typevars!(found, bound, receiver_type.a)
-    collect_free_typevars!(found, bound, receiver_type.b)
-    nothing
-end
-
-function collect_free_typevars!(found, bound, @nospecialize(receiver_type::UnionAll))
-    push!(bound, receiver_type.var)
-    collect_free_typevars!(found, bound, receiver_type.body)
-    pop!(bound)
-    nothing
-end
-
-function collect_free_typevars!(found, bound, @nospecialize(receiver_type::Core.TypeofVararg))
-    collect_free_typevars!(found, bound, receiver_type.T)
-    isdefined(receiver_type, :N) || return
-    collect_free_typevars!(found, bound, receiver_type.N)
-    nothing
-end
-
-function collect_free_typevars!(found, bound, @nospecialize(receiver_type::DataType))
-    for parameter in receiver_type.parameters
-        collect_free_typevars!(found, bound, parameter)
-    end
-    nothing
-end
-
-function collect_free_typevars!(found, bound, @nospecialize(receiver_type::TypeObject))
-    held = type_object_held(receiver_type)
-    collect_free_typevars!(found, bound, held)
-end
-
-collect_free_typevars!(_found, _bound, @nospecialize(::Any)) = nothing
-
-# A datatype whose parameters are still free is a union-all body; binding those parameters yields the union-all
-function bind_free_parameters(@nospecialize(receiver_type))
-    receiver_type isa TypeVar && return receiver_type
-    has_free_variables(receiver_type) || return receiver_type
-    found = TypeVar[]
-    bound = TypeVar[]
-    collect_free_typevars!(found, bound, receiver_type)
-    wrapped = receiver_type
-    for parameter in reverse(found)
-        wrapped = UnionAll(parameter, wrapped)
-    end
-    wrapped
-end
-
 # One field read on a typed receiver
 struct FieldRead{T}
     type::Type{T}               # the receiver's declared type, or the concrete type inferred for it
@@ -72,8 +8,7 @@ struct FieldRead{T}
     receiver::String            # the receiver expression as written
     function FieldRead(receiver_type::Type, field::Symbol, line::Int, receiver::AbstractString)
         text = String(receiver)
-        parameter = bind_free_parameters(receiver_type)
-        new{parameter}(parameter, field, line, text)
+        new{receiver_type}(receiver_type, field, line, text)
     end
 end
 
@@ -256,6 +191,11 @@ end
 
 is_local(state, node) = !isnothing(local_binding(state.scan, node))
 
+# A type with a free variable, such as `Box.body`, names no values; any other constant is itself
+function closed_constant(@nospecialize(value))
+    value isa Type && has_free_variables(value) ? nothing : value
+end
+
 # Walk constant module bindings from `value` along `path[start:end]`
 function descend_constant(@nospecialize(value), path, start::Int)
     current = value
@@ -265,7 +205,7 @@ function descend_constant(@nospecialize(value), path, start::Int)
         current isa Module && isdefined(current, name) && isconst(current, name) || return nothing
         current = getfield(current, name)
     end
-    current
+    closed_constant(current)
 end
 
 # The value a dotted path binds in `mod` when every binding along it is constant; nothing otherwise
@@ -404,6 +344,13 @@ function bind_annotated!(state, types, arg, typevars)
     node = children[2]
     opens_on_typevar(node, typevars) && return
     declared = written_type(state.mod, node)
+    if isnothing(declared) && JS.kind(node) == K"curly"
+        # A parameter such as a `where` variable names no type here, and a parametric struct still bounds the value
+        head = written_type(state.mod, curly_head(node))
+        body = declared_datatype(head)
+        is_struct_head = head isa UnionAll && !isnothing(body) && !isabstracttype(body)
+        declared = is_struct_head ? head : nothing
+    end
     isnothing(declared) && return
     key = type_key(state, named)
     types[key] = declared
@@ -417,8 +364,11 @@ function declared_field_type(T, field)
         isnothing(struct_type) && return nothing
         isstructtype(struct_type) && hasfield(struct_type, field) || return nothing
         member_declared = fieldtype(struct_type, field)
-        member_declared isa Type || return nothing
-        push!(declared, member_declared)
+        # Each part takes its own where-clauses, so a parametric member of a union stays a member
+        for part in union_members(member_declared)
+            part isa Type || return nothing
+            push!(declared, under_clauses_of(part, member))
+        end
     end
     Union{declared...}
 end
@@ -631,9 +581,9 @@ function declared_return_type(code::Vector{Any}, @nospecialize(type_ref))
         (idx >= 1 && idx <= length(code)) || return nothing
         written = code[idx]
     end
-    declared = lowered_constant(code, written, 0)
+    declared = closed_constant(lowered_constant(code, written, 0))
     if isnothing(declared) && is_type_application(written)
-        declared = lowered_constant(code, written.args[2], 0)
+        declared = closed_constant(lowered_constant(code, written.args[2], 0))
     end
     declared isa Type ? declared : nothing
 end

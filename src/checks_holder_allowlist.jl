@@ -23,6 +23,14 @@ end
 
 kinds(::HolderAllowlist) = (:unlisted_holder => :advisory, :stale_allowance => :error)
 
+# Whether `vars` holds this type variable by identity
+function contains_typevar(vars, var)
+    for seen in vars
+        seen === var && return true
+    end
+    false
+end
+
 holds_type(@nospecialize(stored::TypeVar), @nospecialize(held)) = holds_type(stored.ub, held)
 
 holds_type(@nospecialize(stored::Core.TypeofVararg), @nospecialize(held)) = holds_type(stored.T, held)

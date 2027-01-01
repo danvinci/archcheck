@@ -697,3 +697,125 @@ end
     @test isempty(filter(f -> f.kind === :undeclared_return, all_found))
     @test_throws ArgumentError ArchCheck.run(ForeignFields(dirs = ["missing"]), ctx)
 end
+
+@testset "an annotation with an unresolved parameter types its receiver by the head it writes" begin
+    where_pkg = load_package("WhereHeads", """
+    include("owner/Owner.jl")
+    using .Owner
+    include("user/User.jl")
+    using .User
+    """, [
+        "owner/Owner.jl" => """
+        module Owner
+        export Box, Tagged, Holder, Shelf, AbsBox, OpenSub
+        struct Box{T}
+            secret::T
+        end
+        struct Tagged{K,V}
+            secret::V
+        end
+        struct Bound{T} end
+        struct Holder{T,S<:Bound{T}}
+            held::Tagged{S,Int}
+        end
+        struct Shelf{T}
+            held::Box{T}
+            items::Vector{Box{T}}
+        end
+        abstract type AbsBox{K,V} end
+        struct ClosedSub <: AbsBox{Float64,Int}
+            secret::Int
+        end
+        \"\"\"Open subtype\"\"\"
+        struct OpenSub <: AbsBox{Symbol,Int}
+            \"\"\"documented\"\"\"
+            secret::Int
+        end
+        end
+        """,
+        "user/User.jl" => """
+        module User
+        using ..Owner: Box, Tagged, Holder, Shelf, AbsBox
+        struct Mine
+            secret::Int
+        end
+        struct Mark{T} end
+        through_where(box::Box{T}) where {T} = box.secret
+        through_partial(box::Tagged{T,Int}) where {T} = box.secret
+        through_bound(box::Tagged{Symbol,<:Real}) = box.secret
+        through_vector(rows::Vector{T}) where {T} = rows.secret
+        pick(::Mark)::Mine = Mine(1)
+        pick(::Any)::Box{Int} = Box(1)
+        through_union(mark::Union{Mark{T},Nothing}) where {T} = pick(mark).secret
+        through_bounded_field(holder::Holder) = holder.held.secret
+        pick(::Nothing)::Mine = Mine(2)
+        through_abstract(box::AbsBox{Symbol,V}) where {V} = box.secret
+        function through_field_branch(flag::Bool, shelf::Shelf, own::Mine)
+            env = own
+            if flag
+                env = shelf.held
+            end
+            env.secret
+        end
+        function through_field_items(shelf::Shelf)
+            for box in shelf.items
+                box.secret
+            end
+        end
+        end
+        """,
+    ])
+    ctx = case_context(where_pkg)
+    found = ArchCheck.run(ForeignFields(), ctx)
+    rows = sort!([(f.symbol, f.line) for f in found])
+    @test rows == [
+        ("Owner.Box.secret", 7),
+        ("Owner.Box.secret", 22),
+        ("Owner.Box.secret", 26),
+        ("Owner.Holder.held", 14),
+        ("Owner.Shelf.held", 20),
+        ("Owner.Shelf.items", 25),
+        ("Owner.Tagged.secret", 8),
+        ("Owner.Tagged.secret", 9),
+        ("Owner.Tagged.secret", 14),
+    ]
+end
+
+@testset "a constant naming a type with a free variable types no receiver, however the value reaches it" begin
+    free_pkg = load_package("FreeVariable", """
+    include("owner/Owner.jl")
+    using .Owner
+    include("user/User.jl")
+    using .User
+    """, [
+        "owner/Owner.jl" => """
+        module Owner
+        export Box, Raw, forge
+        struct Box{T}
+            secret::T
+        end
+        const Raw = Box.body
+        forge()::Raw = Box(1)
+        end
+        """,
+        "user/User.jl" => """
+        module User
+        using ..Owner: Box, Raw, forge
+        function annotated_local(value)
+            row::Raw = value
+            row.secret
+        end
+        constructed() = Raw(1).secret
+        declared_return() = forge().secret
+        closed(box::Box) = box.secret
+        end
+        """,
+    ])
+    scripts = joinpath(free_pkg.root, "scripts")
+    mkpath(scripts)
+    write(joinpath(scripts, "tool.jl"), "using FreeVariable.Owner: Raw\nannotated(box::Raw) = box.secret\n")
+    ctx = case_context(free_pkg; entry_dirs = [scripts])
+    found = ArchCheck.run(ForeignFields(dirs = ["scripts"]), ctx)
+    rows = [(f.symbol, f.line) for f in found]
+    @test rows == [("Owner.Box.secret", 9)]
+end

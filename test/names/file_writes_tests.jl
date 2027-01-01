@@ -72,6 +72,9 @@ include("writers.jl")
     function bad_write_path(path::String, text::String)
         write(path, text)
     end
+    function bad_parametric_write(path::SubString{T}, text::String) where {T}
+        write(path, text)
+    end
     function bad_broadcast_write(paths::Vector{String}, text::String)
         write.(paths, Ref(text))
     end
@@ -140,6 +143,7 @@ include("writers.jl")
         (:FileWritesPkg, "bad_mv_force", "mv"),
         (:FileWritesPkg, "bad_open", "open"),
         (:FileWritesPkg, "bad_optional_path", "write"),
+        (:FileWritesPkg, "bad_parametric_write", "write"),
         (:FileWritesPkg, "bad_pipeline_chain", "pipeline"),
         (:FileWritesPkg, "bad_pipeline_path", "pipeline"),
         (:FileWritesPkg, "bad_pipeline_positional", "pipeline"),
