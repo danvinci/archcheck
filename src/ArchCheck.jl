@@ -82,7 +82,7 @@ include("catalog.jl")
 include("gate.jl")
 
 # A name a caller writes is exported. A verb the caller qualifies stays public.
-export Finding, emit_jsonl, print_findings, print_architecture, render_evidence
+export Finding, emit_jsonl, emit_sarif, print_findings, print_architecture, render_evidence
 export Check, Context
 export Corpus, ModuleBackEdges, ModuleCycles, OwnerUniqueness, ModulePiracy
 export FileBackEdges, FileSinkable, Sinkable, TupleReturns, TupleIterations, DeadCode, BlanketExports, StaleExports, VisibilityWidening

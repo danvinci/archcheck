@@ -40,16 +40,123 @@ const REPORT_FIELDS = (:module, :kind, :severity, :file, :line, :symbol, :detail
 # The fields of a report line that identify its finding across runs; parsing a line into it skips the others
 const ReportKey = NamedTuple{(:module, :kind, :file, :symbol), NTuple{4,String}}
 
+# Evidence pairs as string-keyed fields for a JSON object
+function json_evidence(f::Finding)
+    Dict{String,String}(string(key) => value for (key, value) in f.evidence)
+end
+
 "Writes each finding as one JSON line to `io`, applying the severities in `severity`"
 function emit_jsonl(io::IO, findings::Vector{Finding}, severity::Dict{Symbol,Symbol})
     for f in findings
-        evidence = Dict{String,String}(string(key) => value for (key, value) in f.evidence)
+        evidence = json_evidence(f)
         level = string(severity[f.kind])
         values = (string(f.mod), string(f.kind), level, f.file, f.line, f.symbol, f.detail, evidence)
         record = NamedTuple{REPORT_FIELDS}(values)
         JSON.print(io, record)
         println(io)
     end
+end
+
+# SARIF 2.1.0 §3.27.10: error stays "error"; an advisory finding reports as "warning"
+function sarif_level(level::Symbol)
+    level === :error && return "error"
+    level === :advisory && return "warning"
+    throw(ArgumentError("SARIF level needs :error or :advisory, got $level"))
+end
+
+# RFC 3986 unreserved bytes, `/`, and sub-delims stay unencoded in a path
+const SARIF_URI_SAFE = Set{UInt8}(codeunits(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/" *
+    "!\$&'()*+,;="
+))
+
+# SARIF 2.1.0 §3.4.3: uri holds a URI, so separators are `/` and reserved bytes are percent-encoded
+function sarif_uri(path::String)
+    posix_path = replace(path, '\\' => '/')
+    encoded_uri = IOBuffer()
+    for uri_byte in codeunits(posix_path)
+        if uri_byte in SARIF_URI_SAFE
+            write(encoded_uri, uri_byte)
+        else
+            hex_pair = string(uri_byte; base = 16, pad = 2)
+            upper_hex = uppercase(hex_pair)
+            print(encoded_uri, '%', upper_hex)
+        end
+    end
+    encoded_bytes = take!(encoded_uri)
+    String(encoded_bytes)
+end
+
+function sarif_rules(findings::Vector{Finding}, severity::Dict{Symbol,Symbol})
+    kinds = Symbol[f.kind for f in findings]
+    unique_kinds = unique(kinds)
+    sort!(unique_kinds; by = string)
+    sample_rule = (; id = "", defaultConfiguration = (; level = ""))
+    rules = typeof(sample_rule)[]
+    for kind in unique_kinds
+        level = sarif_level(severity[kind])
+        configuration = (; level)
+        rule = (; id = string(kind), defaultConfiguration = configuration)
+        push!(rules, rule)
+    end
+    rules
+end
+
+function sarif_result(f::Finding, severity::Dict{Symbol,Symbol})
+    level = sarif_level(severity[f.kind])
+    message = (; text = f.detail)
+    key_text = "$(f.mod)|$(f.kind)|$(f.file)|$(f.symbol)"
+    prints = Dict("archcheck/v1" => key_text)
+    evidence = json_evidence(f)
+    properties = (; var"module" = string(f.mod), symbol = f.symbol, evidence)
+    result = (;
+        ruleId = string(f.kind),
+        level,
+        message,
+        partialFingerprints = prints,
+        properties,
+    )
+    isempty(f.file) && return result
+    artifact = (; uri = sarif_uri(f.file))
+    # SARIF 2.1.0 §3.30.5: startLine is a positive integer, so a file-level finding carries no region
+    if f.line > 0
+        region = (; startLine = f.line)
+        physical = (; artifactLocation = artifact, region)
+        location = (; physicalLocation = physical)
+        locations = typeof(location)[location]
+        return (; result..., locations)
+    end
+    physical = (; artifactLocation = artifact)
+    location = (; physicalLocation = physical)
+    locations = typeof(location)[location]
+    (; result..., locations)
+end
+
+"Writes findings as one SARIF 2.1.0 log to `io`, applying the severities in `severity`"
+function emit_sarif(io::IO, findings::Vector{Finding}, severity::Dict{Symbol,Symbol})
+    rules = sarif_rules(findings, severity)
+    results = JSON.JSONText[]
+    for f in findings
+        result = sarif_result(f, severity)
+        printed = JSON.json(result)
+        raw_result = JSON.JSONText(printed)
+        push!(results, raw_result)
+    end
+    package_version = pkgversion(@__MODULE__)
+    version_text = "0.0.0"
+    if !isnothing(package_version)
+        version_text = string(package_version)
+    end
+    driver = (; name = "ArchCheck", version = version_text, rules)
+    tool = (; driver)
+    run_record = (; tool, results)
+    runs = typeof(run_record)[run_record]
+    log = (;
+        var"$schema" = "https://json.schemastore.org/sarif-2.1.0.json",
+        version = "2.1.0",
+        runs,
+    )
+    JSON.print(io, log)
 end
 
 "Formats a finding's evidence pairs as space-separated key and value text"

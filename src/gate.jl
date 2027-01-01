@@ -12,11 +12,12 @@ function checks_in(checks::Vector{Check}, wanted::Symbol)
     phased
 end
 
-"""Parses `pkg`'s `src/` once and runs the static `checks` (`CHECKS` by default), then `workload()`, then walks the method graph from `entries` and runs the checks that read the graph or the workload. Prints what is new since the last report, writes each finding as a JSON line to `report_path` (`test/out/architecture.jsonl` by default), throws on a finding of an error kind, and returns the findings. `error_kinds` promotes kinds to errors; `entries` are `(function, argument types)` pairs that seed the method graph; `derived` holds the package's `Derived` declarations; `entry_dirs` are script and test directories that `ReachesInternal` holds to the public names. Called at the end of `test/runtests.jl` with `workload = PriorRun()`, it reads what the test suite ran."""
+"""Parses `pkg`'s `src/` once and runs the static `checks` (`CHECKS` by default), then `workload()`, then walks the method graph from `entries` and runs the checks that read the graph or the workload. Prints what is new since the last report, writes each finding as a JSON line to `report_path` (`test/out/architecture.jsonl` by default), writes a SARIF 2.1.0 log to `sarif_path` when that path is set, throws on a finding of an error kind, and returns the findings. `error_kinds` promotes kinds to errors; `entries` are `(function, argument types)` pairs that seed the method graph; `derived` holds the package's `Derived` declarations; `entry_dirs` are script and test directories that `ReachesInternal` holds to the public names. Called at the end of `test/runtests.jl` with `workload = PriorRun()`, it reads what the test suite ran"""
 function gate(pkg::Module;
               src = joinpath(pkgdir(pkg), "src"),
               entry_dirs = String[],
               report_path = joinpath(pkgdir(pkg), "test", "out", "architecture.jsonl"),
+              sarif_path = nothing,
               @nospecialize(io::IO = stdout),
               @nospecialize(checks = CHECKS),
               @nospecialize(error_kinds = ()),
@@ -28,7 +29,8 @@ function gate(pkg::Module;
     promoted = collect(Symbol, error_kinds)
     source = String(src)
     report = String(report_path)
-    run_gate(pkg, source, directories, report, io, listed, promoted, workload, entries, derived)
+    sarif = isnothing(sarif_path) ? nothing : String(sarif_path)
+    run_gate(pkg, source, directories, report, sarif, io, listed, promoted, workload, entries, derived)
 end
 
 # The file a report at `path` lands in: `path` itself, or where its symlinks point, existing or not
@@ -44,11 +46,11 @@ function report_target(path::String)
     target
 end
 
-# Writes the JSONL report beside its target and renames it into place, keeping symlinks and mode
-function write_report(report_path::String, findings::Vector{Finding}, severity::Dict{Symbol,Symbol})
+# Writes the report beside its target and renames it into place, keeping symlinks and mode
+function write_report(report_path::String, findings::Vector{Finding}, severity::Dict{Symbol,Symbol}, emit)
     # A device or pipe takes the bytes itself, since a rename would replace it
     if ispath(report_path) && !isfile(report_path)
-        open(handle -> emit_jsonl(handle, findings, severity), report_path, "w")
+        open(handle -> emit(handle, findings, severity), report_path, "w")
         return nothing
     end
     target = report_target(report_path)
@@ -56,7 +58,7 @@ function write_report(report_path::String, findings::Vector{Finding}, severity::
     folder = dirname(target)
     mkpath(folder)
     mktemp(folder) do staging, handle
-        emit_jsonl(handle, findings, severity)
+        emit(handle, findings, severity)
         close(handle)
         chmod(staging, mode)
         Base.rename(staging, target)
@@ -66,6 +68,7 @@ end
 
 # Inferred once at these types, whatever keywords a caller passed: the keyword method above only narrows them.
 Base.@nospecializeinfer function run_gate(pkg::Module, src::String, entry_dirs::Vector{String}, report_path::String,
+                                         sarif_path::Union{Nothing,String},
                                          @nospecialize(io::IO), checks::Vector{Check}, error_kinds::Vector{Symbol},
                                          @nospecialize(workload), @nospecialize(entries),
                                          @nospecialize(derived::Tuple{Vararg{Derived}}))
@@ -97,7 +100,8 @@ Base.@nospecializeinfer function run_gate(pkg::Module, src::String, entry_dirs::
     new = new_findings(findings, previous)
     fixed = isnothing(previous) ? 0 : length(setdiff(previous, current))
     print_architecture(io, findings, new, fixed, ctx.index.rank, severity)
-    write_report(report_path, findings, severity)
+    write_report(report_path, findings, severity, emit_jsonl)
+    isnothing(sarif_path) || write_report(sarif_path, findings, severity, emit_sarif)
 
     errors = filter(f -> severity[f.kind] === :error, findings)
     if !isempty(errors)
