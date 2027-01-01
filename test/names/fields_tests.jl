@@ -568,6 +568,172 @@ end
     @test length(found) == length(lines)
 end
 
+@testset "a catch or finally reads what the try had bound, not an inner method's write, and no unreached read" begin
+    reach_pkg = load_package("Reached", """
+    include("owner/Owner.jl")
+    using .Owner
+    include("user/User.jl")
+    using .User
+    """, [
+        "owner/Owner.jl" => """
+        module Owner
+        export make_box
+        struct Box
+            secret::Int
+        end
+        make_box()::Box = Box(1)
+        end
+        """,
+        "user/User.jl" => """
+        module User
+        using ..Owner: make_box
+        struct Mine
+            secret::Int
+        end
+        function caught_after_unbroken_loop(items, own::Mine)
+            env = make_box()
+            try
+                while true
+                    pop!(items)
+                    env = own
+                end
+            catch
+            end
+            env.secret
+        end
+        function caught_between_writes(items, own::Mine)
+            env = own
+            try
+                env = make_box()
+                pop!(items)
+                env = own
+            catch
+                env.secret
+            end
+        end
+        function caught_by_outer_try(items, own::Mine)
+            env = own
+            try
+                try
+                    env = make_box()
+                    pop!(items)
+                    env = own
+                finally
+                    close(items)
+                end
+            catch
+                env.secret
+            end
+        end
+        function read_in_finally(items, own::Mine)
+            env = own
+            try
+                env = make_box()
+                pop!(items)
+                env = own
+            finally
+                env.secret
+            end
+        end
+        function rebound_in_finally(items, own::Mine)
+            env = own
+            try
+                pop!(items)
+            finally
+                env = make_box()
+            end
+            env.secret
+        end
+        function read_after_finally(items, own::Mine)
+            env = make_box()
+            try
+                env = own
+                pop!(items)
+            finally
+                close(items)
+            end
+            env.secret
+        end
+        function every_try_path_returns(own::Mine)
+            env = make_box()
+            try
+                return own
+            catch
+                return own
+            end
+            env.secret
+        end
+        function reached_by_goto(flag::Bool, own::Mine)
+            env = make_box()
+            flag && @goto late
+            return own
+            @label late
+            env.secret
+        end
+        function uncalled_closure_in_try(own::Mine)
+            env = own
+            try
+                rebind = () -> (env = make_box())
+                error("boom")
+            catch
+                env.secret
+            end
+        end
+        function nested_method_in_try(own::Mine)
+            env = own
+            try
+                function rebind()
+                    env = make_box()
+                end
+                error("boom")
+            catch
+                env.secret
+            end
+        end
+        function exiting_finally_reads_body(items, own::Mine)
+            env = own
+            try
+                env = make_box()
+                env = own
+                return pop!(items)
+            finally
+                env.secret
+            end
+        end
+        function label_after_exiting_try(flag::Bool, own::Mine)
+            env = own
+            flag && @goto after
+            try
+                return own
+            finally
+                env = make_box()
+            end
+            @label after
+            env.secret
+        end
+        function unchanged_nested_finally(items, own::Mine)
+            env = own
+            try
+                try
+                    pop!(items)
+                finally
+                    env = make_box()
+                end
+                env = own
+            catch
+                env.secret
+            end
+        end
+        end
+        """,
+    ], "[compat]\njulia = \"1.14\"\n")
+    ctx = case_context(reach_pkg)
+    found = ArchCheck.run(ForeignFields(), ctx)
+    lines = sort!([f.line for f in found if f.symbol == "Owner.Box.secret"])
+    @test lines == [15, 24, 38, 48, 58, 84, 113, 137]
+    @test length(found) == length(lines)
+end
+
 @testset "branch isolation, branch joins, inner keyword returns, union-member skipping, open abstract subtypes, and script dirs" begin
     branch_pkg = load_package("BranchFields", """
     include("owner/Owner.jl")

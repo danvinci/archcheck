@@ -122,6 +122,15 @@ include("writers.jl")
             println(io, line)
         end
     end
+    function bad_returning_try_write(count::Int, path::String)
+        target = count
+        try
+            target = path
+            return nothing
+        finally
+            write(target, "row")
+        end
+    end
     """,
 ])
 
@@ -147,6 +156,7 @@ include("writers.jl")
         (:FileWritesPkg, "bad_pipeline_chain", "pipeline"),
         (:FileWritesPkg, "bad_pipeline_path", "pipeline"),
         (:FileWritesPkg, "bad_pipeline_positional", "pipeline"),
+        (:FileWritesPkg, "bad_returning_try_write", "write"),
         (:FileWritesPkg, "bad_write_path", "write"),
         (:FileWritesPkg, "bad_wrong_target_in_stager", "write"),
     ]

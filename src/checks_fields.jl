@@ -55,17 +55,28 @@ function walk_tail!(visitor, scope, node)
     end
 end
 
+# A method's writes happen when it is called, so no `try` open around its definition sees them
 function walk_method!(visitor, scope, node)
-    typed = method_types(walk_state(visitor), node, scope)
+    state = walk_state(visitor)
+    outer_writes = copy(state.try_writes)
+    empty!(state.try_writes)
+    typed = method_types(state, node, scope)
     walk_tail!(visitor, typed, node)
+    append!(state.try_writes, outer_writes)
+    nothing
 end
 
-# A closure's assignments stay inside it.
+# A closure's assignments stay inside it, and out of any `try` open around it
 function walk_closure!(visitor, scope, node)
+    state = walk_state(visitor)
+    outer_writes = copy(state.try_writes)
+    empty!(state.try_writes)
     children = child_nodes(node)
     inner = copy(scope)
-    bind_closure_params!(walk_state(visitor), inner, children[1])
+    bind_closure_params!(state, inner, children[1])
     walk_typed_scope!(visitor, inner, children[2])
+    append!(state.try_writes, outer_writes)
+    nothing
 end
 
 # Iterator specs bind before the body.
@@ -139,7 +150,7 @@ function bind_target!(visitor, scope, target, @nospecialize(source))
         if isnothing(source)
             delete!(scope, key)
         else
-            scope[key] = source
+            bind!(state, scope, key, source)
         end
         return
     end
@@ -202,7 +213,33 @@ function walk_children!(visitor, scope, node)
     end
 end
 
-# Whether `node` always jumps elsewhere: a return, a throw, a loop break or a loop continue
+# Visit each statement of a block that some path reaches; returns whether a path falls through the block's end
+function visit_reached!(visit::F, block) where {F}
+    statements = child_nodes(block)
+    isnothing(statements) && return true
+    is_open = true
+    for statement in statements
+        if !is_open && JS.kind(statement) == K"macrocall" && is_label_call(statement)
+            # A `@goto` reaches a bare `@label name` even where the statement before it never falls through
+            parts = child_nodes(statement)
+            is_open = length(parts) == 2 && !isnothing(node_symbol(last(parts)))
+        end
+        is_open || continue
+        visit(statement)
+        is_open = !always_exits(statement)
+    end
+    is_open
+end
+
+# The block a `try` runs in its `catch`, `else` or `finally` clause; nothing when it writes no such clause
+function clause_block(node, kind)
+    for part in child_nodes(node)
+        JS.kind(part) == kind && return last(child_nodes(part))
+    end
+    nothing
+end
+
+# Whether `node` leaves no way to fall through: a return, a throw, a loop jump or a closed `try`
 function always_exits(node::JS.SyntaxNode)
     kind = JS.kind(node)
     (kind == K"return" || kind == K"break" || kind == K"continue") && return true
@@ -212,10 +249,16 @@ function always_exits(node::JS.SyntaxNode)
         callee = naming.callee
         return callee === :throw || callee === :error || callee === :rethrow
     end
-    if kind == K"block"
-        children = child_nodes(node)
-        has_children = !isnothing(children) && !isempty(children)
-        has_children && return always_exits(last(children))
+    kind == K"block" && return !visit_reached!(Returns(nothing), node)
+    if kind == K"try"
+        # A `try` falls through by its body and `else`, or by its `catch`, and only where its `finally` does
+        cleanup = clause_block(node, K"finally")
+        !isnothing(cleanup) && always_exits(cleanup) && return true
+        handler = clause_block(node, K"catch")
+        !isnothing(handler) && !always_exits(handler) && return false
+        always_exits(first(child_nodes(node))) && return true
+        otherwise = clause_block(node, K"else")
+        return !isnothing(otherwise) && always_exits(otherwise)
     end
     if is_branch_kind(kind)
         children = child_nodes(node)
@@ -238,22 +281,16 @@ function join_branch_scopes!(scope::ScopeTypes, arms::Vector{ScopeTypes})
     distinct = Union{Type,Deferred}[]
     for key in keys_seen
         empty!(distinct)
-        all_types = true
         for arm in arms
             haskey(arm, key) || continue
             val = arm[key]
             any(seen -> seen === val, distinct) && continue
             push!(distinct, val)
-            val isa Type || (all_types = false)
         end
         if isempty(distinct)
             delete!(scope, key)
-        elseif length(distinct) == 1
-            scope[key] = first(distinct)
-        elseif all_types
-            scope[key] = Union{distinct...}
         else
-            scope[key] = Deferred(BranchStep{Deferred}(copy(distinct)))
+            scope[key] = joined_binding(distinct)
         end
     end
     scope
@@ -385,12 +422,53 @@ function visit_scoped_node!(state::ReadState, scope::ScopeTypes, node::JS.Syntax
     false
 end
 
+# A `catch` may see any binding the body held, and a `finally` any the whole `try` held
+function walk_try!(visitor, scope, node)
+    state = walk_state(visitor)
+    body = first(child_nodes(node))
+    handler = clause_block(node, K"catch")
+    otherwise = clause_block(node, K"else")
+    cleanup = clause_block(node, K"finally")
+    push!(state.try_writes, copy(scope))
+    walk_typed_scope!(visitor, scope, body)
+    caught = copy(last(state.try_writes))
+    arms = ScopeTypes[]
+    if !always_exits(body)
+        isnothing(otherwise) || walk_typed_scope!(visitor, scope, otherwise)
+        is_open = isnothing(otherwise) || !always_exits(otherwise)
+        is_open && push!(arms, copy(scope))
+    end
+    if !isnothing(handler)
+        walk_typed_scope!(visitor, caught, handler)
+        always_exits(handler) || push!(arms, caught)
+    end
+    join_branch_scopes!(scope, arms)
+    # An enclosing `try` sees everything this one held, and `finally` writes straight into it
+    held = pop!(state.try_writes)
+    if !isempty(state.try_writes)
+        enclosing = last(state.try_writes)
+        join_branch_scopes!(enclosing, ScopeTypes[enclosing, held])
+    end
+    isnothing(cleanup) && return
+    # A `return` or `break` also runs `finally` on the body's bindings, yet what it writes then does not fall through
+    completed = isempty(arms) ? copy(scope) : scope
+    # A first walk reads what an exception may leave, where that differs from the body's bindings
+    is_same = length(held) == length(completed) &&
+              all(pair -> get(completed, pair.first, nothing) === pair.second, held)
+    is_same || walk_typed_scope!(visitor, held, cleanup)
+    walk_typed_scope!(visitor, completed, cleanup)
+    nothing
+end
+
 function walk_typed_scope!(visitor, scope, node)
     kind = JS.kind(node)
     (kind == K"break" || kind == K"continue") && return walk_jump!(visitor, scope, node)
     children = child_nodes(node)
     isnothing(children) && return
     kind == K"quote" && return
+    # A statement no path reaches holds no read and no write
+    kind == K"block" && return visit_reached!(statement -> walk_typed_scope!(visitor, scope, statement), node)
+    kind == K"try" && return walk_try!(visitor, scope, node)
     is_method_form(node) && return walk_method!(visitor, scope, node)
     if (kind == K"->" || kind == K"do") && length(children) >= 2
         return walk_closure!(visitor, scope, node)

@@ -164,11 +164,31 @@ struct ReadState{N,E,U,C,D,S}
     declared::D                      # the run's package declared-return cache behind its lock
     steps::S                         # the run's iterate-step cache behind its lock
     jumps::Vector{PendingJump{ScopeTypes}}   # jumps written so far that no enclosing loop or block has taken
+    try_writes::Vector{ScopeTypes}           # per open `try`, what each name held at its entry or since
 end
 
-# A walk starts with no pending jump
+# A walk starts with no pending jump and no open `try`
 function ReadState(mod, scan, project, structs, reads, undeclared, inferred, declared, steps)
-    ReadState(mod, scan, project, structs, reads, undeclared, inferred, declared, steps, PendingJump{ScopeTypes}[])
+    jumps = PendingJump{ScopeTypes}[]
+    try_writes = ScopeTypes[]
+    ReadState(mod, scan, project, structs, reads, undeclared, inferred, declared, steps, jumps, try_writes)
+end
+
+# What a name holds when it may hold any of these distinct values: the value, a union of types, or a step over them
+function joined_binding(values::Vector{Union{Type,Deferred}})
+    length(values) == 1 && return first(values)
+    all(value -> value isa Type, values) && return Union{values...}
+    Deferred(BranchStep{Deferred}(copy(values)))
+end
+
+# Bind a name in `scope`, and join the write into an open `try`, whose `catch` may see it
+function bind!(state, scope, key, @nospecialize(bound))
+    scope[key] = bound
+    isempty(state.try_writes) && return
+    held = last(state.try_writes)
+    prior = get!(held, key, bound)
+    prior === bound || (held[key] = joined_binding(Union{Type,Deferred}[prior, bound]))
+    nothing
 end
 
 # Whether `table` holds an answer for `key`, and that answer; unspecialized so one lookup serves every key
@@ -353,7 +373,7 @@ function bind_annotated!(state, types, arg, typevars)
     end
     isnothing(declared) && return
     key = type_key(state, named)
-    types[key] = declared
+    bind!(state, types, key, declared)
 end
 
 # The type a field read on T yields: the field's declared type, or for a Union the Union of each member's
@@ -968,10 +988,20 @@ function step_value(state, step::TupleStep)
     tuple_element(state, step.source, step.position)
 end
 
+# Each join or `try` write nests a step, so nested steps unwind on a stack and a long chain cannot overflow
 function step_value(state, step::BranchStep)
     types = Type[]
     calls = UndeclaredCall[]
-    for option in step.options
+    seen = Base.IdSet{Deferred}()
+    pending = reverse(step.options)
+    while !isempty(pending)
+        option = pop!(pending)
+        if option isa Deferred && option.step isa BranchStep && isnothing(option.result)
+            option in seen && continue
+            push!(seen, option)
+            append!(pending, reverse(option.step.options))
+            continue
+        end
         outcome = resolved(state, option)
         typed = typed_part(outcome)
         isnothing(typed) || push!(types, typed)
