@@ -617,6 +617,12 @@ function project_toml(repo)
     (project, Base.parsed_toml(project))
 end
 
+"""Whether the package identified by `uuid` and `name` is a Julia standard library"""
+function is_stdlib_package(uuid::Base.UUID, name::AbstractString)
+    pkgid = Base.PkgId(uuid, String(name))
+    Base.is_stdlib(pkgid)
+end
+
 """The packages the project in `repo` lists under [deps]. `Base.env_project_file` finds the project file Julia would
 read for that directory, and `Base.parsed_toml` reads it through the loader's cache."""
 function project_dependencies(repo)

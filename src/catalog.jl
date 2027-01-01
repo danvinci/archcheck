@@ -37,5 +37,6 @@ const CHECKS = (
     SplitRecords(),
     UnboundTypeParameters(),
     StaleDeps(),
+    DepsCompat(),
 )
 

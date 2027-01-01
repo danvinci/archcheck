@@ -175,3 +175,89 @@ function run(@nospecialize(check::StaleDeps), ctx)
     sort!(findings; by = finding -> (finding.kind, finding.symbol))
 end
 
+# --- Dependency compat bounds ---
+
+"""Runs in `CHECKS`. `julia`, `[deps]`, `[weakdeps]`, or (when `check_extras`) `[extras]` in `Project.toml` lacks a `[compat]` entry. Entries in `[sources]` and (unless `check_stdlibs`) standard libraries are skipped. `allowed` lists exempt `Symbol` or `String` names; an unused entry is a stale allowance"""
+struct DepsCompat{A<:NTuple{N,String} where N} <: Check
+    check_extras::Bool    # whether [extras] entries require a [compat] entry
+    check_stdlibs::Bool   # whether standard libraries require a [compat] entry
+    allowed::A            # package names (or "julia") exempt from [compat]
+end
+
+function compat_name(@nospecialize(item))
+    item isa Symbol && return string(item)
+    item isa AbstractString && return String(item)
+    throw(ArgumentError("DepsCompat expects Symbol or String names in allowed, got $item"))
+end
+
+function DepsCompat(; check_extras::Bool = true, check_stdlibs::Bool = false, @nospecialize(allowed = ()))
+    names = ntuple(position -> compat_name(allowed[position]), length(allowed))
+    DepsCompat(check_extras, check_stdlibs, names)
+end
+
+kinds(::DepsCompat) = (:missing_compat => :advisory, :stale_allowance => :error)
+
+has_toml_key(table, key::String) = table isa AbstractDict && haskey(table, key)
+
+function missing_compat_entries(parsed, check_extras::Bool, check_stdlibs::Bool)
+    compat = get(parsed, "compat", nothing)
+    sources = get(parsed, "sources", nothing)
+    missing = Tuple{String,String}[]
+    seen = Set{String}()
+    if !has_toml_key(compat, "julia")
+        push!(missing, ("julia", "julia"))
+        push!(seen, "julia")
+    end
+    sections = check_extras ? ("deps", "weakdeps", "extras") : ("deps", "weakdeps")
+    for section in sections
+        table = get(parsed, section, nothing)
+        table isa AbstractDict || continue
+        for (name, raw_uuid) in table
+            name in seen && continue
+            has_toml_key(compat, name) && continue
+            has_toml_key(sources, name) && continue
+            dep_uuid = Base.UUID(raw_uuid::String)
+            !check_stdlibs && is_stdlib_package(dep_uuid, name) && continue
+            push!(seen, name)
+            push!(missing, (name, section))
+        end
+    end
+    missing
+end
+
+function compat_allowances(root_mod::Symbol, project_file::String, allowed, matched::Set{String})
+    findings = Finding[]
+    for name in allowed
+        name in matched && continue
+        detail = name * " is allowed to omit [compat] and has one or is skipped"
+        finding = Finding(root_mod, :stale_allowance, project_file, name, 0, detail)
+        push!(findings, finding)
+    end
+    findings
+end
+
+function run(@nospecialize(check::DepsCompat), ctx)
+    root_mod = nameof(ctx.root)
+    loaded = project_toml(ctx.index.repo)
+    isnothing(loaded) && return compat_allowances(root_mod, "Project.toml", check.allowed, Set{String}())
+    project_path, parsed = loaded
+    project_file = relpath(project_path, ctx.index.repo)
+    missing = missing_compat_entries(parsed, check.check_extras, check.check_stdlibs)
+    allowed_set = Set{String}(check.allowed)
+    matched = Set{String}()
+    findings = Finding[]
+    for (name, section) in missing
+        if name in allowed_set
+            push!(matched, name)
+            continue
+        end
+        evidence = Pair{Symbol,String}[:section => section]
+        detail = "entry lacks a [compat] bound"
+        finding = Finding(root_mod, :missing_compat, project_file, name, 0, detail, evidence)
+        push!(findings, finding)
+    end
+    unused = compat_allowances(root_mod, project_file, check.allowed, matched)
+    append!(findings, unused)
+    sort!(findings; by = finding -> (finding.kind, finding.symbol))
+end
+

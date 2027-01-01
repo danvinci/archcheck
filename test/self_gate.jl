@@ -69,12 +69,13 @@ function exhibit_checks()
     active = Check[]
     for check in ArchCheck.CHECKS
         is_strict_rule = any(rule -> check isa rule, STRICT_RULES)
-        is_replaced = is_strict_rule || check isa ForeignFields
+        is_replaced = is_strict_rule || check isa ForeignFields || check isa DepsCompat
         is_replaced || push!(active, check)
     end
     for rule in STRICT_RULES
         push!(active, rule(strict = true))
     end
+    push!(active, DepsCompat(allowed = (:julia, :JSON)))
     push!(active, ForeignFields(dirs = ["scripts"]))
     allowed = (("src/shape/plants.jl", :allowed_call),)
     allowlist = CallerAllowlist((:guarded, Core.getfield), allowed; dirs = ["scripts"])

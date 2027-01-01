@@ -151,3 +151,77 @@ Unicode = "4ec0a83e-493e-50e2-b9ac-8f72acf5a8f5"
     @test isempty(ArchCheck.run(StaleDeps(), Context(ArchCheck)))
 end
 
+const COMPAT_MISSING_CASE = load_package("CompatMissingCase", "", Pair{String,String}[], """
+[deps]
+JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+LocalDep = "11111111-1111-1111-1111-111111111111"
+
+[weakdeps]
+StructUtils = "ec057cc2-7a8d-4b58-b3b3-92acb9f63b42"
+
+[extras]
+ExtraDep = "22222222-2222-2222-2222-222222222222"
+TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[sources]
+LocalDep = {path = "../LocalDep"}
+
+[compat]
+StructUtils = "2"
+""")
+
+const COMPAT_OK_CASE = load_package("CompatOkCase", "", Pair{String,String}[], """
+[deps]
+JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[compat]
+JSON = "1"
+julia = "1.14"
+""")
+
+@testset "DepsCompat checks julia, deps, weakdeps, and extras while skipping sources and stdlibs" begin
+    @test any(check -> check isa DepsCompat, ArchCheck.CHECKS)
+    ctx = case_context(COMPAT_MISSING_CASE)
+    found = ArchCheck.run(DepsCompat(), ctx)
+    @test evidence_rows(found, :section) == [
+        (:missing_compat, "ExtraDep", "extras"),
+        (:missing_compat, "JSON", "deps"),
+        (:missing_compat, "julia", "julia"),
+    ]
+    for finding in found
+        @test finding.file == "Project.toml"
+        @test finding.line == 0
+        @test finding.mod === :CompatMissingCase
+    end
+
+    with_stdlibs = ArchCheck.run(DepsCompat(check_stdlibs = true), ctx)
+    @test evidence_rows(with_stdlibs, :section) == [
+        (:missing_compat, "ExtraDep", "extras"),
+        (:missing_compat, "JSON", "deps"),
+        (:missing_compat, "Random", "deps"),
+        (:missing_compat, "TOML", "extras"),
+        (:missing_compat, "Test", "extras"),
+        (:missing_compat, "julia", "julia"),
+    ]
+
+    without_extras = ArchCheck.run(DepsCompat(check_stdlibs = true, check_extras = false), ctx)
+    @test evidence_rows(without_extras, :section) == [
+        (:missing_compat, "JSON", "deps"),
+        (:missing_compat, "Random", "deps"),
+        (:missing_compat, "julia", "julia"),
+    ]
+
+    allowed = ArchCheck.run(DepsCompat(allowed = (:julia, "JSON", :StructUtils)), ctx)
+    @test sort!([(finding.kind, finding.symbol) for finding in allowed]) == [
+        (:missing_compat, "ExtraDep"),
+        (:stale_allowance, "StructUtils"),
+    ]
+
+    @test isempty(ArchCheck.run(DepsCompat(), case_context(COMPAT_OK_CASE)))
+end
+
