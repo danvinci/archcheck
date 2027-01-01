@@ -98,19 +98,25 @@ const TypeKey = Union{Symbol,JS.SyntaxNode}
 struct ReceiverStep{D}
     names::IdDict{TypeKey,Union{Type,D}}   # frozen scope types
     node::JS.SyntaxNode                    # expression this step types
+    function ReceiverStep{D}(names::IdDict{TypeKey,Union{Type,D}}, node::JS.SyntaxNode) where {D}
+        new{D}(names, node)
+    end
 end
 
 struct IteratedStep{D}
     source::Union{Type,D}              # collection this step takes an element from
+    IteratedStep{D}(source::Union{Type,D}) where {D} = new{D}(source)
 end
 
 struct TupleStep{D}
     source::Union{Type,D}              # tuple this step takes an element from
     position::Int                      # element index, 1-based
+    TupleStep{D}(source::Union{Type,D}, position::Int) where {D} = new{D}(source, position)
 end
 
 struct BranchStep{D}
     options::Vector{Union{Type,D}}     # distinct bindings merged across live branch arms
+    BranchStep{D}(options::Vector{Union{Type,D}}) where {D} = new{D}(options)
 end
 
 # A bound value's type, computed on the first read; the four steps are the whole set
