@@ -593,6 +593,48 @@ function project_dependencies(repo)
     dependencies
 end
 
+# `type` with all outer `UnionAll` wrappers stripped, from `Base.unwrap_unionall`
+unwrap_unionall(@nospecialize(type)) = Base.unwrap_unionall(type)
+
+# Whether a tuple signature ends in a `Vararg`, from `Base.isvatuple`
+is_vararg_tuple(@nospecialize(signature)) = Base.isvatuple(signature)
+
+# Whether dispatch prefers method `left` over method `right`, from `Base.morespecific`
+is_more_specific_method(left::Method, right::Method) = Base.morespecific(left, right)
+
+# The method dispatch selects for `signature` in the current world, or nothing when none or ambiguous
+function which_method(@nospecialize(signature))
+    world = Base.get_world_counter()
+    found = Base._which(signature; world, raise = false)
+    isnothing(found) ? nothing : found.method::Method
+end
+
+# Whether matching `body` constrains static parameter `var`, via `Base.Compiler.constrains_var`
+function constrains_parameter(
+    var::TypeVar,
+    @nospecialize(body),
+    match_inhabited::Bool,
+    nonempty_vararg::Bool,
+    inhabited_params::Bool,
+)
+    mode = match_inhabited ? Core.Compiler.MATCH_INHABITED : Core.Compiler.MATCH_TYPEOF
+    Base.Compiler.constrains_var(var, body, mode, nonempty_vararg, inhabited_params)
+end
+
+# Subset of `indices` read via `:static_parameter` in `method`'s lowered IR; all of them when source is absent
+function read_static_parameters(method::Method, indices::Vector{Int})
+    isdefined(method, :source) || return copy(indices)
+    lowered = Base.uncompressed_ir(method)
+    candidates = BitSet(indices)
+    used = BitSet()
+    for stmt in lowered.code
+        stmt isa Expr && stmt.head === :static_parameter || continue
+        slot = stmt.args[1]::Int
+        slot in candidates && push!(used, slot)
+    end
+    [idx for idx in indices if idx in used]
+end
+
 """The native code Julia compiled for `instance`. An instance's `cache` chains its `CodeInstance`s through `next`;
 the native one has no `owner`, which an external interpreter's entries set."""
 function native_code(instance::Core.MethodInstance)

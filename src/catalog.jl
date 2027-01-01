@@ -35,5 +35,6 @@ const CHECKS = (
     ConstantKeyNamedTuples(),
     CartesianBreaks(),
     SplitRecords(),
+    UnboundTypeParameters(),
 )
 
