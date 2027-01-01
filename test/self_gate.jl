@@ -20,6 +20,7 @@ const NOT_APPLICABLE = (
     (ClosureArguments, "no tag-sensitive callee is configured for this package"),
     (WrittenAny, "ArchCheck inspects arbitrary loaded Julia types and lowered CodeInfo arrays, which require Any"),
     (StringPayloads, "ArchCheck indexes parsed files and sites by repo-relative path strings"),
+    (ZeroAllocs, "requires optional weakdep AllocCheck, which is not loaded in core Pkg.test()"),
 )
 
 function exhibit_workload()

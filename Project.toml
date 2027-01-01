@@ -5,7 +5,14 @@ version = "0.2.0"
 [deps]
 JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
 
+[weakdeps]
+AllocCheck = "9b6a8646-10ed-4001-bbdc-1d2f46dfbb1a"
+
+[extensions]
+ArchCheckAllocCheckExt = "AllocCheck"
+
 [compat]
+AllocCheck = "0.2"
 JSON = "1.7"
 julia = "1.14"
 

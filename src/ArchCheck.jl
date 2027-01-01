@@ -51,6 +51,7 @@ include("checks_pairwise_concat.jl")
 include("checks_literal_table_clones.jl")
 include("checks_reach.jl")
 include("checks_opt.jl")
+include("checks_ext.jl")
 include("checks_derived.jl")
 include("checks_waits.jl")
 include("checks_untyped_task_results.jl")
@@ -90,6 +91,7 @@ export ReachesInternal, DeclaredModules, DeclaredExtensions, ImportedNames
 export ForeignFields, BoxedCaptures, UnusedBindings, AbstractFields, TypeBranches, StorageOverloads, ExpressionClones
 export OneProducer, CacheKeys, CachedCalls, DerivedReaders
 export CallerAllowlist, Independent, ReaderSet, InferredCalls, OptAnalysis, OptEntry
+export ZeroAllocs
 export UnreachedMethods, UnreadWaits, UntypedTaskResults, UntypedParses, UntypedInvokelatest
 export UntypedNospecializeCalls, ClosureArguments
 export SpecializationBudget, ClosureNamedTuples, UnionTupleSignatures
@@ -104,6 +106,7 @@ export Derived, PriorRun
 export SourceIndex, FileNode, FileScan, MethodSite, CallSite, MethodGraph
 export Observation
 public gate, run, kinds, phase, CHECKS
+public run_zero_allocs
 
 include("precompile.jl")   # last: it gates the finished module
 
