@@ -141,3 +141,90 @@ end
     length_finding = by_signature[on_length]
     @test ev(length_finding, :owner) == "Base"
 end
+
+@testset "ModulePiracy allows companion modules and site pairs and flags stale allowances" begin
+    ctx = case_context(METHOD_FAMILY)
+    sib_a = METHOD_FAMILY.pkg.SibA
+    with_companion = ArchCheck.run(ModulePiracy(strict = true, allowed = (sib_a,)), ctx)
+    remaining = Set((finding.mod, finding.symbol) for finding in with_companion)
+    @test !((:SibB, "length") in remaining)
+    @test !((:SibB, "one") in remaining)
+    @test !((:SibB, "spread") in remaining)
+    @test !((:MethodFamily, "spread") in remaining)
+    @test (:SibB, "+") in remaining
+    @test (:GlueExt, "-") in remaining
+    @test !any(finding -> finding.kind === :stale_allowance, with_companion)
+
+    site_allowed = (
+        ("src/sibb/SibB.jl", Symbol("+")),
+        ("src/sibb/SibB.jl", :never_pirated),
+        Base.Sys,
+    )
+    with_sites = ArchCheck.run(ModulePiracy(allowed = site_allowed), ctx)
+    stale = sort!([(finding.kind, finding.file, finding.symbol) for finding in with_sites if finding.kind === :stale_allowance])
+    @test stale == [
+        (:stale_allowance, "", "Base.Sys"),
+        (:stale_allowance, "src/sibb/SibB.jl", "never_pirated"),
+    ]
+    @test !any(finding -> finding.kind === :module_piracy && finding.symbol == "+", with_sites)
+    @test_throws ArgumentError ModulePiracy(allowed = (:bad,))
+end
+
+const UNION_COMPANION_FAMILY = load_package("UnionCompanionFamily", """
+module CompA
+struct A end
+end
+module CompB
+struct B end
+end
+module UserMod
+using ..CompA, ..CompB
+struct Own end
+Base.:+(::Union{Own, CompA.A}) = 1
+Base.:-(::Union{CompA.A, CompB.B}) = 2
+end
+""")
+
+@testset "ModulePiracy marks companion modules used when they rescue union arguments beside others" begin
+    ctx = case_context(UNION_COMPANION_FAMILY)
+    comp_a = UNION_COMPANION_FAMILY.pkg.CompA
+    comp_b = UNION_COMPANION_FAMILY.pkg.CompB
+
+    one_companion = ArchCheck.run(ModulePiracy(strict = true, allowed = (comp_a,)), ctx)
+    @test [(finding.kind, finding.mod, finding.symbol) for finding in one_companion] == [
+        (:module_piracy, :UserMod, "-"),
+    ]
+
+    two_companions = ArchCheck.run(ModulePiracy(strict = true, allowed = (comp_a, comp_b)), ctx)
+    @test isempty(two_companions)
+end
+
+const DUAL_COMPANION_FAMILY = load_package("DualCompanionFamily", """
+module CompA
+struct A end
+verb(x) = x
+end
+module CompB
+struct B end
+end
+module UserMod
+using ..CompA, ..CompB
+CompA.verb(::CompB.B) = 2
+Base.:+(::CompA.A, ::CompB.B) = 1
+end
+""")
+
+@testset "ModulePiracy marks each sufficient companion used when two companions independently rescue a method" begin
+    ctx = case_context(DUAL_COMPANION_FAMILY)
+    comp_a = DUAL_COMPANION_FAMILY.pkg.CompA
+    comp_b = DUAL_COMPANION_FAMILY.pkg.CompB
+
+    raw = ArchCheck.run(ModulePiracy(strict = true), ctx)
+    unallowed = sort!([(finding.kind, finding.mod, finding.symbol) for finding in raw])
+    @test unallowed == [
+        (:module_piracy, :UserMod, "+"),
+        (:module_piracy, :UserMod, "verb"),
+    ]
+    rescued = ArchCheck.run(ModulePiracy(strict = true, allowed = (comp_a, comp_b)), ctx)
+    @test isempty(rescued)
+end

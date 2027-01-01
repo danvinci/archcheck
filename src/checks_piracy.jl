@@ -83,38 +83,111 @@ function owner_scopes(home::Module, root::Module, strict::Bool, repo)
     Module[root]
 end
 
+# Split mixed piracy allowances into companion modules and `(file, symbol)` site pairs
+function split_piracy_allowances(allowed)
+    own_modules = Module[]
+    allowed_sites = Tuple{String,Symbol}[]
+    for entry in allowed
+        if entry isa Module
+            push!(own_modules, entry)
+        else
+            push!(allowed_sites, entry)
+        end
+    end
+    (; own_modules, allowed_sites)
+end
+
+function is_method_piracy(members, arguments, scopes::Vector{Module}, own_modules::Vector{Module}, strict::Bool)
+    owns_function = mod -> is_in_any_scope(mod, scopes, strict) || is_in_any_scope(mod, own_modules, false)
+    owns_argument = mod -> is_in_any_scope(mod, scopes, false) || is_in_any_scope(mod, own_modules, false)
+    all_foreign(members, owns_function) && all_foreign(arguments, owns_argument)
+end
+
+function record_rescuing_modules!(used_modules::Set{Module}, members, arguments, scopes::Vector{Module},
+                                  own_modules::Vector{Module}, strict::Bool)
+    for companion in own_modules
+        others = Module[mod for mod in own_modules if mod !== companion]
+        is_needed = is_method_piracy(members, arguments, scopes, others, strict)
+        is_sufficient = !is_method_piracy(members, arguments, scopes, Module[companion], strict)
+        (is_needed || is_sufficient) && push!(used_modules, companion)
+    end
+    used_modules
+end
+
+function piracy_finding(home::Module, method::Method, function_type, recorded::RecordedPaths)
+    file, line = method_site(method, recorded)
+    owner = type_module(function_type)
+    if isnothing(owner)
+        owner_path = type_text(function_type)
+    else
+        full_owner = fullname(owner)
+        owner_path = join(full_owner, ".")
+    end
+    signature = type_text(method.sig)
+    evidence = [:owner => owner_path, :signature => signature]
+    key = module_key(home)
+    name = string(method.name)
+    detail = "extends a function from outside its owner on no type its owner holds"
+    Finding(key, :module_piracy, file, name, line, detail, evidence)
+end
+
+function stale_piracy_findings(index::SourceIndex, root::Module, own_modules::Vector{Module},
+                               allowed_sites::Vector{Tuple{String,Symbol}}, used_modules::Set{Module},
+                               used_sites::Set{Tuple{String,Symbol}})
+    findings = Finding[]
+    root_mod = nameof(root)
+    for companion in own_modules
+        companion in used_modules && continue
+        label = join(fullname(companion), ".")
+        detail = label * " is allowed as own and excuses no type piracy"
+        push!(findings, Finding(root_mod, :stale_allowance, "", label, 0, detail))
+    end
+    for pair in allowed_sites
+        pair in used_sites && continue
+        detail = string(pair[2]) * " is allowed as type piracy and commits none"
+        push!(findings, stale_finding(index, root, pair, detail, Pair{Symbol,String}[]))
+    end
+    findings
+end
+
 # module-piracy: the function is foreign to every owner scope, and every argument type to their subtrees. A keyword
 # method is judged by the function it wraps.
-function check_module_piracy(defined, root::Module; recorded::RecordedPaths, strict::Bool)
+function check_module_piracy(defined, root::Module; recorded::RecordedPaths, strict::Bool,
+                             index::Union{Nothing,SourceIndex} = nothing, allowed = ())
     findings = Finding[]
     repo = recorded.repo
     homes = unique(method.module for method in defined)
     scopes_by_home = Dict(home => owner_scopes(home, root, strict, repo) for home in homes)
+    split = split_piracy_allowances(allowed)
+    site_set = Set{Tuple{String,Symbol}}(split.allowed_sites)
+    used_modules = Set{Module}()
+    used_sites = Set{Tuple{String,Symbol}}()
+    empty_modules = Module[]
     for method in defined
         home = method.module
         scopes = scopes_by_home[home]
         function_type, arguments = split_signature(method.sig)
-        # A Union in the function slot is foreign when every member is foreign.
         members = union_members(function_type)
-        owns_function = mod -> is_in_any_scope(mod, scopes, strict)
-        all_foreign(members, owns_function) || continue
-        owns_argument = mod -> is_in_any_scope(mod, scopes, false)
-        all_foreign(arguments, owns_argument) || continue
-        file, line = method_site(method, recorded)
-        owner = type_module(function_type)
-        if isnothing(owner)
-            owner_path = type_text(function_type)
-        else
-            full_owner = fullname(owner)
-            owner_path = join(full_owner, ".")
+        is_method_piracy(members, arguments, scopes, empty_modules, strict) || continue
+        if !isempty(split.own_modules) && !is_method_piracy(members, arguments, scopes, split.own_modules, strict)
+            record_rescuing_modules!(used_modules, members, arguments, scopes, split.own_modules, strict)
+            continue
         end
-        signature = type_text(method.sig)
-        evidence = [:owner => owner_path, :signature => signature]
-        key = module_key(home)
-        name = string(method.name)
-        detail = "extends a function from outside its owner on no type its owner holds"
-        finding = Finding(key, :module_piracy, file, name, line, detail, evidence)
-        push!(findings, finding)
+        file, _ = method_site(method, recorded)
+        site_key = (file, method.name)
+        if site_key in site_set
+            push!(used_sites, site_key)
+            continue
+        end
+        push!(findings, piracy_finding(home, method, function_type, recorded))
     end
+    isnothing(index) && return findings
+    append!(findings, stale_piracy_findings(index, root, split.own_modules, split.allowed_sites,
+                                            used_modules, used_sites))
     findings
+end
+
+function run(@nospecialize(check::ModulePiracy), ctx)
+    check_module_piracy(ctx.defined, ctx.root; recorded = ctx.recorded, strict = check.strict,
+                        index = ctx.index, allowed = check.allowed)
 end

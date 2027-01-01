@@ -142,11 +142,24 @@ struct OwnerUniqueness <: Check
     strict::Bool   # a module and one it encloses count as two owners
 end
 OwnerUniqueness(; strict::Bool = false) = OwnerUniqueness(strict)
-"""Runs in `CHECKS`. A method extends a function owned outside the package on argument types owned outside it. With `strict`, the defining module stands for the package: its own functions, its own subtree's types. A module in the package's `ext/` directory owns what it defines and what the root owns, in either mode."""
-struct ModulePiracy <: Check
+"""Runs in `CHECKS`. A method extends a function owned outside the package on argument types owned outside it. With `strict`, the defining module stands for the package: its own functions, its own subtree's types. A module in the package's `ext/` directory owns what it defines and what the root owns, in either mode. `allowed` holds companion `Module` values treated as own alongside the package and/or `(repo-relative path, symbol)` pairs; an unused entry is a stale allowance"""
+struct ModulePiracy{A<:NTuple{N,Union{Module,Tuple{String,Symbol}}} where N} <: Check
     strict::Bool   # ownership is the defining module's rather than the package's
+    allowed::A     # companion modules treated as own, and/or (repo-relative path, symbol) entries
 end
-ModulePiracy(; strict::Bool = false) = ModulePiracy(strict)
+
+function piracy_allowances(@nospecialize(written))
+    ntuple(length(written)) do position
+        entry = written[position]
+        entry isa Module && return entry
+        if entry isa Tuple && length(entry) == 2
+            return (String(entry[1]), Symbol(entry[2]))
+        end
+        throw(ArgumentError("ModulePiracy allows a Module or (path, symbol) pair, got $entry"))
+    end
+end
+
+ModulePiracy(; strict::Bool = false, allowed = ()) = ModulePiracy(strict, piracy_allowances(allowed))
 """Runs in `CHECKS`. A method reads a name the package's load binds only after the method's file is done: in a file it includes later, an import placed later, or a module it opens later."""
 struct FileBackEdges <: Check end
 """Runs in `CHECKS`. Every function a definition calls lives in one lower-ranked file, and every name it reads is bound by the time that file loads. The module's types and the package's exported or public names are vocabulary and place nothing"""
@@ -269,8 +282,7 @@ kinds(::ModuleCycles) = (:cycle => :error,)
 run(check::OwnerUniqueness, ctx) = check_dup_owners(ctx.mods, ctx.index.rank; strict = check.strict)
 kinds(::OwnerUniqueness) = (:duplicate_owner => :error,)
 
-run(check::ModulePiracy, ctx) = check_module_piracy(ctx.defined, ctx.root; recorded = ctx.recorded, strict = check.strict)
-kinds(::ModulePiracy) = (:module_piracy => :error,)
+kinds(::ModulePiracy) = (:module_piracy => :error, :stale_allowance => :error)
 
 run(::TupleReturns, ctx) = check_tuple_returns(ctx.index)
 kinds(::TupleReturns) = (:tuple_return => :advisory,)
