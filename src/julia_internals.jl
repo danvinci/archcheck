@@ -541,12 +541,9 @@ end
 """Each file the load of `package` included, in start order, with its module path below `package`; nothing without a
 cache file or once a file changed. `Base.pkgorigins` names the cache, `Base.parse_cache_header` its sources."""
 function recorded_includes(package::Module)
-    id = Base.PkgId(package)
-    origin = get(Base.pkgorigins, id, nothing)
-    isnothing(origin) && return nothing
-    cachefile = origin.cachepath
-    isnothing(cachefile) && return nothing
-    _, (_, sources, _) = Base.parse_cache_header(cachefile)
+    header = cache_header(Base.PkgId(package))
+    isnothing(header) && return nothing
+    _, (_, sources, _) = header
     found = Tuple{String,Vector{String}}[]
     for source in sources
         # The entry file carries the empty `PkgId`; the load reads it before any include.
@@ -554,6 +551,42 @@ function recorded_includes(package::Module)
         is_unchanged(source) || return nothing
         path = normpath(source.filename)
         push!(found, (path, source.modpath))
+    end
+    found
+end
+
+# The parsed precompile cache header for `id`; nothing when no cache file exists on disk
+function cache_header(id::Base.PkgId)
+    origin = get(Base.pkgorigins, id, nothing)
+    isnothing(origin) && return nothing
+    cachefile = origin.cachepath
+    isnothing(cachefile) && return nothing
+    isfile(cachefile) || return nothing
+    Base.parse_cache_header(cachefile)
+end
+
+"""Packages directly required by `id`'s precompile cache header; nothing when `id` has no cache file"""
+function cached_requires(id::Base.PkgId)
+    header = cache_header(id)
+    isnothing(header) && return nothing
+    modules, (_, _, requires) = header
+    own_ids = Set{Base.PkgId}(first(pair) for pair in modules)
+    push!(own_ids, id)
+    found = Base.PkgId[]
+    for pair in requires
+        first(pair) in own_ids || continue
+        push!(found, last(pair))
+    end
+    unique!(found)
+end
+
+"""UUIDs directly required by `package`'s precompile cache header; empty when uncached"""
+function required_uuids(package::Module)
+    requires = cached_requires(Base.PkgId(package))
+    found = Set{Base.UUID}()
+    isnothing(requires) && return found
+    for pkgid in requires
+        isnothing(pkgid.uuid) || push!(found, pkgid.uuid)
     end
     found
 end
@@ -577,13 +610,20 @@ function loaded_package(name::String)
     nothing
 end
 
+"""The path and parsed TOML table of the project file for `repo`; nothing when none exists"""
+function project_toml(repo)
+    project = Base.env_project_file(repo)
+    project isa String || return nothing
+    (project, Base.parsed_toml(project))
+end
+
 """The packages the project in `repo` lists under [deps]. `Base.env_project_file` finds the project file Julia would
 read for that directory, and `Base.parsed_toml` reads it through the loader's cache."""
 function project_dependencies(repo)
     dependencies = Set{Base.UUID}()
-    project = Base.env_project_file(repo)
-    project isa String || return dependencies
-    parsed = Base.parsed_toml(project)
+    loaded = project_toml(repo)
+    isnothing(loaded) && return dependencies
+    _, parsed = loaded
     listed = get(parsed, "deps", nothing)
     isnothing(listed) && return dependencies
     for uuid in values(listed)

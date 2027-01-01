@@ -68,3 +68,86 @@ bound_ok(x::T) where {T} = T
     ]
 end
 
+const STALE_DEPS_CASE = load_package("StaleDepsCase", """
+using Random
+import Unicode as U
+@static if VERSION < v"1.0"
+    using Dates
+end
+include("kept.jl")
+@static if false
+    include("skipped.jl")
+end
+helper() = U.normalize("a")
+""", [
+    "kept.jl" => "rand_one() = rand()\n",
+    "skipped.jl" => "using TOML\n",
+], """
+[deps]
+Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
+Logging = "56ddb016-857b-54e1-b83d-db4d58db5568"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
+Unicode = "4ec0a83e-493e-50e2-b9ac-8f72acf5a8f5"
+UUIDs = "cf7118a7-6976-5b1a-9a39-7adc72f591a4"
+
+[weakdeps]
+UUIDs = "cf7118a7-6976-5b1a-9a39-7adc72f591a4"
+""")
+
+const EXT_DEP_CASE = load_package("ExtDepCase", "", [
+    "../ext/ExtDepCaseRandomExt.jl" => """
+    module ExtDepCaseRandomExt; __precompile__(false)
+    using Random, Dates
+    end
+    """,
+], """
+[deps]
+Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
+
+[weakdeps]
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+
+[extensions]
+ExtDepCaseRandomExt = "Random"
+""")
+
+const MACRO_DEP_CASE = load_package("MacroDepCase", """
+macro load_unicode()
+    :(import Unicode)
+end
+@load_unicode()
+norm_text(s) = Unicode.normalize(s)
+""", Pair{String,String}[], """
+[deps]
+Unicode = "4ec0a83e-493e-50e2-b9ac-8f72acf5a8f5"
+"""; cached = true)
+
+@testset "StaleDeps checks Project.toml deps against imports and cache requires" begin
+    @test any(check -> check isa StaleDeps, ArchCheck.CHECKS)
+    ctx = case_context(STALE_DEPS_CASE)
+    found = ArchCheck.run(StaleDeps(), ctx)
+    @test length(found) == 1
+    stale = only(found)
+    @test stale.kind === :stale_dep
+    @test stale.file == "Project.toml"
+    @test stale.line == 0
+    @test stale.symbol == "Logging"
+    @test stale.mod === :StaleDepsCase
+    @test ev(stale, :uuid) == "56ddb016-857b-54e1-b83d-db4d58db5568"
+
+    filtered = ArchCheck.run(StaleDeps(allowed = (:Logging, :Random, :AbsentDep)), ctx)
+    @test sort!([(finding.kind, finding.symbol) for finding in filtered]) == [
+        (:stale_allowance, "AbsentDep"),
+        (:stale_allowance, "Random"),
+    ]
+
+    macro_ctx = case_context(MACRO_DEP_CASE)
+    @test isempty(ArchCheck.run(StaleDeps(), macro_ctx))
+    ext_ctx = case_context(EXT_DEP_CASE)
+    @test any(mod -> nameof(mod) === :ExtDepCaseRandomExt, ext_ctx.mods)
+    ext_found = ArchCheck.run(StaleDeps(), ext_ctx)
+    @test [(finding.kind, finding.symbol) for finding in ext_found] == [(:stale_dep, "Dates")]
+    @test isempty(ArchCheck.run(StaleDeps(), Context(ArchCheck)))
+end
+

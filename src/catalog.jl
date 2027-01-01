@@ -36,5 +36,6 @@ const CHECKS = (
     CartesianBreaks(),
     SplitRecords(),
     UnboundTypeParameters(),
+    StaleDeps(),
 )
 

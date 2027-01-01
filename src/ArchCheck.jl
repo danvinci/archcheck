@@ -103,7 +103,7 @@ export OwnTypeMethods, ImportAllowlist, TakerAllowlist, HolderAllowlist
 export UndefinedGlobals, PairwiseConcat, LiteralTableClones, CartesianBreaks, SplitRecords
 export CatchBlocks, FileWrites, MutableStructs, MutableGlobals
 export PublicDocstrings, SameFields
-export UnboundTypeParameters
+export UnboundTypeParameters, StaleDeps
 export Derived, PriorRun
 export SourceIndex, FileNode, FileScan, MethodSite, CallSite, MethodGraph
 export Observation
