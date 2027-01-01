@@ -591,6 +591,49 @@ function required_uuids(package::Module)
     found
 end
 
+"""Transitive dependency UUIDs from cache headers, falling back to `fallback_deps` when `root` is uncached"""
+function transitive_dependency_uuids(
+    root::Module,
+    own_mods::Set{Module},
+    fallback_deps::Vector{Tuple{Base.UUID,String}},
+)
+    root_id = Base.PkgId(root)
+    pending = Base.PkgId[root_id]
+    for mod in own_mods
+        mod_root = Base.moduleroot(mod)
+        pkgid = Base.PkgId(mod_root)
+        isnothing(pkgid.uuid) && continue
+        push!(pending, pkgid)
+    end
+    allowed_ids = Set{Base.PkgId}()
+    seen = Set{Base.PkgId}()
+    while !isempty(pending)   # bounded: each package id enters `seen` once
+        current = pop!(pending)
+        current in seen && continue
+        push!(seen, current)
+        requires = cached_requires(current)
+        if isnothing(requires)
+            current == root_id || continue
+            for (dep_uuid, dep_name) in fallback_deps
+                dep_id = Base.PkgId(dep_uuid, dep_name)
+                push!(allowed_ids, dep_id)
+                push!(pending, dep_id)
+            end
+            continue
+        end
+        for dep_id in requires
+            dep_id in allowed_ids && continue
+            push!(allowed_ids, dep_id)
+            push!(pending, dep_id)
+        end
+    end
+    uuids = Set{Base.UUID}()
+    for pkgid in allowed_ids
+        isnothing(pkgid.uuid) || push!(uuids, pkgid.uuid)
+    end
+    uuids
+end
+
 # A cached source is the file on disk when its size and CRC-32C match; `Base._crc32c` is the checksum loading uses.
 function is_unchanged(source)
     isfile(source.filename) || return false
@@ -680,6 +723,26 @@ function read_static_parameters(method::Method, indices::Vector{Int})
     end
     [idx for idx in indices if idx in used]
 end
+
+# Methods matching `signature` when Julia flags an ambiguity among them; empty otherwise
+function ambiguous_matches(@nospecialize(signature))
+    world = Base.get_world_counter()
+    has_ambig = Ref{Int32}(0)
+    min_world = Ref(typemin(UInt))
+    max_world = Ref(typemax(UInt))
+    matches = Base._methods_by_ftype(signature, nothing, -1, world, true, min_world, max_world, has_ambig)::Vector{Any}
+    has_ambig[] == 0 && return Method[]
+    found = Method[]
+    for match in matches
+        item = match::Core.MethodMatch
+        push!(found, item.method)
+    end
+    found
+end
+
+# Whether `left` and `right` are ambiguous under `Base.isambiguous`
+is_ambiguous_pair(left::Method, right::Method; ambiguous_bottom::Bool = false) =
+    Base.isambiguous(left, right; ambiguous_bottom)
 
 """The native code Julia compiled for `instance`. An instance's `cache` chains its `CodeInstance`s through `next`;
 the native one has no `owner`, which an external interpreter's entries set."""

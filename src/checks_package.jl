@@ -261,3 +261,147 @@ function run(@nospecialize(check::DepsCompat), ctx)
     sort!(findings; by = finding -> (finding.kind, finding.symbol))
 end
 
+# --- Method ambiguities ---
+
+"""Configured through `gate(...; checks)`. Two methods are ambiguous when a call matches both and neither is more specific, scoped to the package's modules, `Base`, `Core`, and transitive dependencies. `ambiguous_bottom` includes ambiguities matching only `Union{}` parameters. `allowed` lists `(repo-relative path, symbol)` pairs exempt from the rule; an unused entry is a stale allowance"""
+struct MethodAmbiguities{A<:NTuple{N,Tuple{String,Symbol}} where N} <: Check
+    ambiguous_bottom::Bool   # whether ambiguities involving only Union{} parameters count
+    allowed::A               # (repo-relative path, symbol) pairs exempt from ambiguity findings
+end
+
+MethodAmbiguities(; ambiguous_bottom::Bool = false, allowed = ()) =
+    MethodAmbiguities(ambiguous_bottom, definition_pairs(allowed))
+
+kinds(::MethodAmbiguities) = (:method_ambiguity => :advisory, :stale_allowance => :error)
+
+# Package modules and transitive dependency UUIDs admitted as ambiguity partners
+struct AmbiguityScope
+    own_mods::Set{Module}           # loaded modules owned by the checked package and its extensions
+    allowed_uuids::Set{Base.UUID}   # transitive dependency UUIDs from cache headers or Project.toml
+end
+
+function project_dep_entries(repo::AbstractString)
+    entries = Tuple{Base.UUID,String}[]
+    loaded = project_toml(repo)
+    isnothing(loaded) && return entries
+    _, parsed = loaded
+    deps = get(parsed, "deps", nothing)
+    deps isa AbstractDict || return entries
+    for (name, raw_uuid) in deps
+        dep_uuid = Base.UUID(raw_uuid::String)
+        push!(entries, (dep_uuid, name))
+    end
+    entries
+end
+
+function ambiguity_scope(ctx)
+    own_mods = Set{Module}(package_modules(ctx))
+    fallback = project_dep_entries(ctx.index.repo)
+    allowed_uuids = transitive_dependency_uuids(ctx.root, own_mods, fallback)
+    AmbiguityScope(own_mods, allowed_uuids)
+end
+
+function is_partner_module(mod::Module, scope::AmbiguityScope)
+    mod in scope.own_mods && return true
+    root = Base.moduleroot(mod)
+    root in scope.own_mods && return true
+    (root === Base || root === Core) && return true
+    uuid = package_uuid(root)
+    !isnothing(uuid) && uuid in scope.allowed_uuids
+end
+
+function ambiguity_candidates(method::Method, scope::AmbiguityScope)
+    matches = ambiguous_matches(method.sig)
+    isempty(matches) && return Method[]
+    candidates = Method[]
+    for other in matches
+        other === method && continue
+        is_partner_module(other.module, scope) || continue
+        is_more_specific(other.sig, method.sig) && continue
+        push!(candidates, other)
+    end
+    candidates
+end
+
+function canonical_method_pair(left::Method, right::Method)
+    order = cmp(left.file, right.file)
+    order == 0 && (order = cmp(left.line, right.line))
+    if order == 0
+        left_sig = type_text(left.sig)
+        right_sig = type_text(right.sig)
+        order = cmp(left_sig, right_sig)
+    end
+    order <= 0 ? (left, right) : (right, left)
+end
+
+function ambiguity_finding(primary::Method, other::Method, recorded::RecordedPaths)
+    file, line = method_site(primary, recorded)
+    other_file, other_line = method_site(other, recorded)
+    owner = module_key(primary.module)
+    symbol = written_name(primary.name)
+    other_mod = join(fullname(other.module), ".")
+    evidence = Pair{Symbol,String}[
+        :signature => type_text(primary.sig),
+        :other_module => other_mod,
+        :other_file => other_file,
+        :other_line => string(other_line),
+        :other_signature => type_text(other.sig),
+    ]
+    detail = "method is ambiguous with another matching method"
+    Finding(owner, :method_ambiguity, file, symbol, line, detail, evidence)
+end
+
+function ambiguity_partner_chunk(defined, range::UnitRange{Int}, scope::AmbiguityScope)
+    Vector{Method}[ambiguity_candidates(defined[index], scope) for index in range]
+end
+
+function collect_ambiguity_candidates(defined, scope::AmbiguityScope)
+    count = length(defined)
+    count == 0 && return Vector{Method}[]
+    worker_count = min(Threads.nthreads(), count)
+    if worker_count == 1
+        return ambiguity_partner_chunk(defined, 1:count, scope)
+    end
+    chunk_size = cld(count, worker_count)
+    ranges = UnitRange{Int}[]
+    tasks = Task[]
+    for start in 1:chunk_size:count
+        stop = min(start + chunk_size - 1, count)
+        chunk = start:stop
+        push!(ranges, chunk)
+        push!(tasks, Threads.@spawn ambiguity_partner_chunk($defined, $chunk, $scope))
+    end
+    partner_lists = Vector{Vector{Method}}(undef, count)
+    for (chunk, task) in zip(ranges, tasks)
+        chunk_results = task_result(task, Vector{Vector{Method}})
+        for (offset, index) in enumerate(chunk)
+            partner_lists[index] = chunk_results[offset]
+        end
+    end
+    partner_lists
+end
+
+function check_method_ambiguities(defined, scope::AmbiguityScope, recorded::RecordedPaths, ambiguous_bottom::Bool)
+    partner_lists = collect_ambiguity_candidates(defined, scope)
+    seen_pairs = Set{Tuple{Method,Method}}()
+    findings = Finding[]
+    for (method, candidates) in zip(defined, partner_lists), other in candidates
+        pair = canonical_method_pair(method, other)
+        pair in seen_pairs && continue
+        push!(seen_pairs, pair)
+        is_ambiguous_pair(pair[1], pair[2]; ambiguous_bottom) || continue
+        primary, partner = pair[1].module in scope.own_mods ? pair : (pair[2], pair[1])
+        finding = ambiguity_finding(primary, partner, recorded)
+        push!(findings, finding)
+    end
+    sort!(findings; by = finding -> (finding.file, finding.line, finding.symbol,
+                                     last(finding.evidence[1]), last(finding.evidence[5])))
+end
+
+function run(@nospecialize(check::MethodAmbiguities), ctx)
+    scope = ambiguity_scope(ctx)
+    allowed = collect(Tuple{String,Symbol}, check.allowed)
+    found = check_method_ambiguities(ctx.defined, scope, ctx.recorded, check.ambiguous_bottom)
+    stale_text(name) = string(name) * " is allowed to be ambiguous and has no ambiguity"
+    filter_allowed_definitions(ctx.index, ctx.root, found, allowed, stale_text)
+end

@@ -225,3 +225,95 @@ julia = "1.14"
     @test isempty(ArchCheck.run(DepsCompat(), case_context(COMPAT_OK_CASE)))
 end
 
+const AMBIG_CASE = load_package("AmbigCase", """
+struct Alpha
+end
+struct Beta
+end
+pair_op(::Alpha, ::Any) = 1
+pair_op(::Any, ::Alpha) = 2
+clean_op(::Alpha) = 1
+clean_op(::Beta) = 2
+bottom_only(::Type{<:Int}) = 1
+bottom_only(::Type{<:String}) = 2
+shared_op(::Alpha, ::Any) = 1
+""")
+
+function package_toml_uuid(root::AbstractString)
+    text = read(joinpath(root, "Project.toml"), String)
+    matched = match(r"uuid = \"([^\"]+)\"", text)
+    matched.captures[1]
+end
+
+const AMBIG_OUTSIDER = load_package("AmbigOutsider", """
+using AmbigCase
+AmbigCase.shared_op(::Any, ::AmbigCase.Alpha) = 2
+""", Pair{String,String}[], """
+[deps]
+AmbigCase = "$(package_toml_uuid(AMBIG_CASE.root))"
+""")
+
+@testset "MethodAmbiguities deduplicates pairs, filters unrelated packages, and handles allowances" begin
+    @test !any(check -> check isa MethodAmbiguities, ArchCheck.CHECKS)
+    ctx = case_context(AMBIG_CASE)
+    found = ArchCheck.run(MethodAmbiguities(), ctx)
+    @test length(found) == 1
+    amb = only(found)
+    @test amb.kind === :method_ambiguity
+    @test amb.symbol == "pair_op"
+    @test amb.file == joinpath("src", "AmbigCase.jl")
+    @test ev(amb, :other_module) == "AmbigCase"
+    @test ev(amb, :other_file) == joinpath("src", "AmbigCase.jl")
+    @test ev(amb, :other_line) == "7"
+    @test !isempty(ev(amb, :signature))
+    @test !isempty(ev(amb, :other_signature))
+
+    with_bottom = ArchCheck.run(MethodAmbiguities(ambiguous_bottom = true), ctx)
+    @test sort!([finding.symbol for finding in with_bottom]) == ["bottom_only", "pair_op"]
+
+    allowed = (
+        ("src/AmbigCase.jl", :pair_op),
+        ("src/AmbigCase.jl", :clean_op),
+    )
+    filtered = ArchCheck.run(MethodAmbiguities(; allowed), ctx)
+    @test [(finding.kind, finding.symbol) for finding in filtered] == [(:stale_allowance, "clean_op")]
+    @test !any(finding -> finding.symbol == "shared_op", found)
+
+    outsider_ctx = case_context(AMBIG_OUTSIDER)
+    outsider_found = ArchCheck.run(MethodAmbiguities(), outsider_ctx)
+    @test length(outsider_found) == 1
+    dep_amb = only(outsider_found)
+    @test dep_amb.kind === :method_ambiguity
+    @test dep_amb.symbol == "shared_op"
+    @test dep_amb.file == joinpath("src", "AmbigOutsider.jl")
+    @test ev(dep_amb, :other_module) == "AmbigCase"
+    @test ev(dep_amb, :other_file) == relpath(joinpath(AMBIG_CASE.src, "AmbigCase.jl"), AMBIG_OUTSIDER.root)
+
+    @test isempty(ArchCheck.run(MethodAmbiguities(), Context(ArchCheck)))
+end
+
+const AMBIG_MACRO_CASE = load_package("AmbigMacroCase", """
+struct Item
+end
+macro make_ambig(name, kind, reversed::Bool)
+    left_sig = :(\$(esc(name))(::\$(esc(kind)), ::Any))
+    right_sig = :(\$(esc(name))(::Any, ::\$(esc(kind))))
+    first_sig, second_sig = reversed ? (right_sig, left_sig) : (left_sig, right_sig)
+    first_def = Expr(:function, first_sig, Expr(:block, __source__, 1))
+    second_def = Expr(:function, second_sig, Expr(:block, __source__, 2))
+    Expr(:block, __source__, first_def, __source__, second_def)
+end
+@make_ambig(fwd_op, Item, false)
+@make_ambig(rev_op, Item, true)
+""")
+
+@testset "MethodAmbiguities orders same-location macro methods deterministically by signature" begin
+    macro_ctx = case_context(AMBIG_MACRO_CASE)
+    macro_found = ArchCheck.run(MethodAmbiguities(), macro_ctx)
+    @test all(finding -> finding.file == ev(finding, :other_file) &&
+                         string(finding.line) == ev(finding, :other_line), macro_found)
+    @test [(finding.symbol, ev(finding, :signature) < ev(finding, :other_signature)) for finding in macro_found] == [
+        ("fwd_op", true),
+        ("rev_op", true),
+    ]
+end
