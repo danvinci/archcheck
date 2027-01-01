@@ -162,7 +162,7 @@ end
 DeadCode(; public_is_entry::Bool = true) = DeadCode(public_is_entry)
 """Runs in `CHECKS`. A module wrapper exports its whole namespace with `names` and `all` set."""
 struct BlanketExports <: Check end
-"""Runs in `CHECKS`. An exported name is undefined; a name a module only declares `public` is no export"""
+"""Runs in `CHECKS`. An exported or `public` name is undefined"""
 struct StaleExports <: Check end
 """Runs in `CHECKS`. A module exports or declares public a binding owned by another package module at a wider visibility than its owner declares; with `strict`, a module enclosing the binding's owner counts too"""
 struct VisibilityWidening <: Check

@@ -142,16 +142,18 @@ function check_visibility_widening(mods, index::SourceIndex; strict::Bool)
     findings
 end
 
-# stale-export: Julia accepts `export foo` with no `foo`, so a deleted definition leaves the name exported
-# forever and no load ever complains.
+# Julia accepts `export` or `public` with no binding, so a deleted definition stays published silently
 function check_stale_exports(mods; repo)
     findings = Finding[]
     for M in mods
         owner = module_key(M)
         path, line = module_site(M, repo)
-        for n in exported_names(M)
+        module_name = nameof(M)
+        for n in names(M)
+            n === module_name && continue
             isdefined(M, n) && continue
-            found = Finding(owner, :stale_export, path, string(n), line, "exported name is never defined")
+            detail = Base.isexported(M, n) ? "exported name is never defined" : "public name is never defined"
+            found = Finding(owner, :stale_export, path, string(n), line, detail)
             push!(findings, found)
         end
     end

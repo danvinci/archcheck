@@ -49,7 +49,9 @@ hidden() = 2
 
 const DEFINED_EXPORT = load_package("DefinedExport", """
 export present
+public documented
 present() = 1
+documented() = 2
 """)
 
 const REACHED = load_package("InternalNames", """
@@ -219,11 +221,13 @@ end
     @test isempty(found)
 end
 
-@testset "an exported name with no definition is stale, and an undefined public name is no export" begin
+@testset "an exported or public name with no definition is stale" begin
     stale_ctx = case_context(MISSING_EXPORT)
     stale = ArchCheck.run(StaleExports(), stale_ctx)
-    @test only(stale).symbol == "vanished"
-    @test only(stale).kind === :stale_export
+    @test sort!([(f.kind, f.symbol) for f in stale]) == [
+        (:stale_export, "planned"),
+        (:stale_export, "vanished"),
+    ]
     fresh_ctx = case_context(DEFINED_EXPORT)
     fresh = ArchCheck.run(StaleExports(), fresh_ctx)
     @test isempty(fresh)
@@ -361,8 +365,9 @@ end
     ArchCheck.gate(pkg; report_path = link, io = devnull, checks)
     @test islink(link)
     linked_report = joinpath(folder, "reports", "first.jsonl")
-    record = JSON.parse(readline(linked_report))
-    @test record["symbol"] == "vanished"
+    records = [JSON.parse(line) for line in eachline(linked_report)]
+    symbols = sort!([record["symbol"] for record in records])
+    @test symbols == ["planned", "vanished"]
 
     ArchCheck.gate(pkg; report_path = "/dev/null", io = devnull, checks)
     @test !isfile("/dev/null")
