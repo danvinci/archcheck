@@ -112,3 +112,40 @@ end
     entry_c_dispatches = parse(Int, entry_c_raw)
     @test entry_c_dispatches < ns_dispatches
 end
+
+const OPT_BOTTOM = load_package("OptBottom", """
+always_arg_error(x::Int) = throw(ArgumentError("bad"))
+always_error(x::Int) = error("boom")
+always_method_error(x::Int) = x + "bad"
+always_loop(x::Int) = (while true end)
+guarded_step(x::Int) = (x < 0 && always_arg_error(x); x + 1)
+guarded_cached(flag::Bool, x::Int) = flag ? always_arg_error(x) : x + 1
+""")
+
+@testset "opt analysis reports always-throwing and non-returning root entries" begin
+    ctx = case_context(OPT_BOTTOM)
+    pkg = OPT_BOTTOM.pkg
+    cases = (
+        (pkg.always_arg_error, "ArgumentError"),
+        (pkg.always_error, "ErrorException"),
+        (pkg.always_method_error, "MethodError"),
+        (pkg.always_loop, "Union{}"),
+    )
+    for (fn, expected_throw) in cases
+        check = OptAnalysis(OptEntry[OptEntry(fn, Tuple{Int})])
+        one = only(ArchCheck.run(check, ctx))
+        @test one.kind === :always_throws
+        @test ev(one, :returns) == "Union{}"
+        @test ev(one, :throws) == expected_throw
+    end
+    guarded_check = OptAnalysis(OptEntry[OptEntry(pkg.guarded_step, Tuple{Int})])
+    guarded_found = ArchCheck.run(guarded_check, ctx)
+    @test !any(finding -> finding.kind === :always_throws, guarded_found)
+    cached_caller = OptEntry(pkg.guarded_cached, Tuple{Bool,Int})
+    arg_error_entry = OptEntry(pkg.always_arg_error, Tuple{Int})
+    paired = ArchCheck.run(OptAnalysis(OptEntry[cached_caller, arg_error_entry]), ctx)
+    paired_one = only(filter(finding -> finding.kind === :always_throws, paired))
+    @test paired_one.symbol == arg_error_entry.symbol
+    @test ev(paired_one, :returns) == "Union{}"
+    @test ev(paired_one, :throws) == "ArgumentError"
+end

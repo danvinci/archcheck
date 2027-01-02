@@ -11,6 +11,8 @@ end
 struct CachedOptFrame
     called::Vector{Core.MethodInstance} # instances the frame's edges name
     counts::Union{Nothing,OptCounts}    # counts once judged; nothing while cached only for traversal
+    returns_bottom::Bool                # inference proved the frame's return type is Union{}
+    thrown::String                      # printed exception type when returns_bottom holds; empty otherwise
 end
 
 """One concrete call in the opt-analysis corpus: a callable and its argument types as a `Tuple` type."""
@@ -30,7 +32,7 @@ function OptEntry(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}))
     OptEntry{Core.Typeof(f),argtypes}(f, argtypes, symbol)
 end
 
-"""Configured through `gate(...; checks)` with a corpus of concrete calls. A call whose inferred code dispatches at runtime, or boxes a captured local, is a finding. An empty corpus reports nothing."""
+"""Configured through `gate(...; checks)` with a corpus of concrete calls. A call whose inferred code dispatches at runtime, boxes a captured local, or never returns (`:always_throws`) is a finding. An empty corpus reports nothing"""
 struct OptAnalysis{E} <: Check
     entries::Vector{E}                  # corpus calls, each one specialization
 end
@@ -53,7 +55,7 @@ function judged_counts(frame, instance::Core.MethodInstance, interp)
     OptCounts(frame_dispatches, frame_boxes)
 end
 
-# Counts live runtime dispatches and boxed locals across frames reached from the entry; constant results count neither
+# Dispatch and box counts across reached frames, plus the root frame's bottom return outcome
 function opt_counts(@nospecialize(entry::OptEntry), modules, interp,
                     cache::IdDict{Core.MethodInstance,CachedOptFrame})
     root = method_instance_at(entry.f, entry.argtypes)
@@ -70,11 +72,16 @@ function opt_counts(@nospecialize(entry::OptEntry), modules, interp,
         if isnothing(cached) || (judged && isnothing(cached.counts))
             frame = inference_frame(instance, interp)
             if isnothing(frame)
-                cached = CachedOptFrame(Core.MethodInstance[], OptCounts(0, 0))
+                cached = CachedOptFrame(Core.MethodInstance[], OptCounts(0, 0), false, "")
             else
                 called = called_instances(frame)
+                outcome = frame.result
+                return_type = widened_lattice_type(outcome.result)
+                returns_bottom = return_type === Union{}
+                thrown_type = returns_bottom ? widened_lattice_type(outcome.exc_result) : nothing
+                thrown = isnothing(thrown_type) ? "" : type_text(thrown_type)
                 counts = judged ? judged_counts(frame, instance, interp) : nothing
-                cached = CachedOptFrame(called, counts)
+                cached = CachedOptFrame(called, counts, returns_bottom, thrown)
             end
             cache[instance] = cached
         end
@@ -85,7 +92,8 @@ function opt_counts(@nospecialize(entry::OptEntry), modules, interp,
             dispatches += counts.dispatches
         end
     end
-    (; dispatches, boxes)
+    root_cached = cache[root]
+    (; dispatches, boxes, returns_bottom = root_cached.returns_bottom, thrown = root_cached.thrown)
 end
 
 # A frame of a package module whose instance is the one Julia compiles for its signature, or the entry's own
@@ -121,18 +129,23 @@ function check_opt_entries(entries; recorded, modules)
     interp = inference_interpreter()
     cache = IdDict{Core.MethodInstance,CachedOptFrame}()
     for entry in entries
-        counts = opt_counts(entry, module_set, interp, cache)
-        counts.dispatches == 0 && counts.boxes == 0 && continue
+        result = opt_counts(entry, module_set, interp, cache)
+        result.dispatches == 0 && result.boxes == 0 && !result.returns_bottom && continue
         mod, file, line = entry_location(entry, recorded)
-        if counts.dispatches > 0
+        if result.dispatches > 0
             push!(findings, Finding(mod, :runtime_dispatch, file, entry.symbol, line,
                   "runtime dispatch in the inferred graph of this entry",
-                  [:dispatches => string(counts.dispatches)]))
+                  [:dispatches => string(result.dispatches)]))
         end
-        if counts.boxes > 0
+        if result.boxes > 0
             push!(findings, Finding(mod, :inferred_box, file, entry.symbol, line,
                   "a captured local is boxed in the inferred graph of this entry",
-                  [:boxes => string(counts.boxes)]))
+                  [:boxes => string(result.boxes)]))
+        end
+        if result.returns_bottom
+            push!(findings, Finding(mod, :always_throws, file, entry.symbol, line,
+                  "inference proves this entry never returns",
+                  [:returns => "Union{}", :throws => result.thrown]))
         end
     end
     findings
@@ -140,4 +153,6 @@ end
 
 run(check::OptAnalysis, ctx) = check_opt_entries(check.entries; recorded = ctx.recorded, modules = package_modules(ctx))
 
-kinds(::OptAnalysis) = (:runtime_dispatch => :advisory, :inferred_box => :advisory)
+const OPT_KINDS = (:runtime_dispatch => :advisory, :inferred_box => :advisory, :always_throws => :advisory)
+
+kinds(::OptAnalysis) = OPT_KINDS
