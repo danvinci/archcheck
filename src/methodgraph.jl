@@ -30,24 +30,40 @@ struct MethodGraph
     typed::Dict{Method,Vector{Core.CodeInfo}}   # caller -> the code inference typed at each instance walked, unoptimized
 end
 
-# Where a runtime-dispatched call can land depends on its signature alone, so one graph matches each signature once.
-struct CallLandings{M<:AbstractSet,P<:AbstractVector,C<:AbstractDict}
+# Runtime-dispatched landings depend on signature alone, so one graph caches each signature and closure pair once
+struct CallLandings{M<:AbstractSet,P<:AbstractVector,C<:AbstractDict,K<:AbstractDict,N<:AbstractDict}
     module_set::Set{Module}   # modules whose methods expand and whose methods a dispatched call can land on
-    held::M                   # package methods a callee unknown at its site can land on
-    prefixes::P               # the signatures of the held methods' functions, each open after its function slot
-    by_call::C                # call signature -> the written method and specialization of each landing
+    held::M                   # static package methods an unknown callee can land on
+    prefixes::P               # signatures of held methods' functions, each open after its function slot
+    by_call::C                # call signature -> written method and specialization of each static landing
+    by_closure::K             # (call signature, closure type) -> matched (written method, specialization) pairs
+    no_method::N              # callee type -> whether that function has no methods at all
+    global_closures::P        # package-owned closure types held in live module globals
 end
 
 function CallLandings(modules, values, defined)
     module_set = Set{Module}(modules)
+    held_values = Set{Symbol}(values)
+    for mod in modules, name in names(mod)
+        name === nameof(mod) || push!(held_values, name)
+    end
     held = Base.IdSet{Method}()
     for method in defined
         method.module in module_set || continue
-        is_held(method, values) && push!(held, method)
+        is_held(method, held_values) && push!(held, method)
     end
     prefixes = held_signatures(held)
     by_call = IdDict{Any,Vector{Tuple{Method,Core.MethodInstance}}}()
-    CallLandings(module_set, held, prefixes, by_call)
+    by_closure = Dict{Tuple{DataType,Type},Vector{Tuple{Method,Core.MethodInstance}}}()
+    no_method = IdDict{Any,Bool}()
+    global_closures = collect_global_closures(modules, module_set)
+    CallLandings(module_set, held, prefixes, by_call, by_closure, no_method, global_closures)
+end
+
+# Per-walk Rapid Type Analysis state: discovered closure types joined incrementally with unknown-callee sites
+struct RtaState{S<:AbstractSet}
+    instantiated::S                             # package-owned closure types discovered in this walk
+    unknown_sites::Set{Tuple{Method,DataType}}  # (caller, call) unknown-callee sites recorded so far
 end
 
 """The calls between methods reached from `entries`, each a `Core.MethodInstance` or a `(function, argument types)`
@@ -56,11 +72,10 @@ function method_graph(@nospecialize(entries), modules, values, defined)
     landings = CallLandings(modules, values, defined)
     instances = entry_instances(entries)
     previous = walk_methods(instances, landings)
-    # unbounded: inference reads a callee it already holds more precisely than one it meets mid-walk, so a walk can
-    # land calls differently from the last; each walk only fills inference's cache, and a walk over a full one repeats.
+    # unbounded: each walk fills inference's cache until edges and call facts repeat
     while true
         current = walk_methods(instances, landings)
-        current.edges == previous.edges && return current
+        current.edges == previous.edges && current.calls == previous.calls && return current
         previous = current
     end
 end
@@ -77,12 +92,13 @@ function walk_methods(instances::Vector{Core.MethodInstance}, landings::CallLand
     typed = Dict{Method,Vector{Core.CodeInfo}}()
     pending = copy(instances)
     walked = Dict{Method,Any}()   # method -> the signature its walks cover
-    # A walk only widens what it covers, so a specialization met once stays covered.
+    # A walk only widens what it covers, so a specialization met once stays covered
     met = Base.IdSet{Core.MethodInstance}()
     recorded = Tuple{Core.MethodInstance,Vector{CallFact}}[]
     callees = IdDict{Core.MethodInstance,Vector{Core.MethodInstance}}()
     caused = IdDict{Core.MethodInstance,Core.MethodInstance}()
-    # A resolved call is an edge on the inference frame, including one the optimized code drops.
+    rta = RtaState(Set{Type}(landings.global_closures), Set{Tuple{Method,DataType}}())
+    # A resolved call is an edge on the inference frame, including one the optimized code drops
     interp = inference_interpreter()
     while !isempty(pending)
         reached = pop!(pending)
@@ -90,21 +106,20 @@ function walk_methods(instances::Vector{Core.MethodInstance}, landings::CallLand
         push!(met, reached)
         instance = covering_instance(walked, reached)
         isnothing(instance) && continue
-        walked[instance.def] = instance.specTypes
-        expansion = expand_instance!(edges, typed, pending, instance, landings, interp)
+        expansion = expand_instance!(edges, typed, pending, instance, landings, rta, interp)
         expansion.has_frame || continue
+        walked[instance.def] = instance.specTypes
         caused[reached] = instance
         push!(recorded, (instance, expansion.facts))
         callees[instance] = expansion.targets
     end
     calls = merge_reached_calls(instances, recorded, caused, callees)
-    merge_declared_calls!(calls, walked, interp)
+    merge_declared_calls!(calls, walked, landings.no_method, interp)
     MethodGraph(edges, calls, typed)
 end
 
-# A method walked only at narrower types answers for every argument it accepts, so its declared instance is inferred
-# for facts alone, adding no edge: a bit failing there fails for the call, whatever a default or an entry fixed.
-function merge_declared_calls!(calls, walked, interp)
+# Infers declared signatures for facts alone so narrow-walk bits hold across every argument the method accepts
+function merge_declared_calls!(calls, walked, no_method_cache, interp)
     for (method, covered) in walked
         is_kwcall_method(method) && continue
         declared = declared_instance(method)
@@ -113,9 +128,14 @@ function merge_declared_calls!(calls, walked, interp)
         known = get(calls, caller, nothing)
         isnothing(known) && continue
         frame = inference_frame(declared, interp)
-        isnothing(frame) && continue
+        if isnothing(frame)
+            for index in eachindex(known)
+                known[index] = merged_fact(known[index], veto_fact(known[index]))
+            end
+            continue
+        end
         widest = CallFact[]
-        record_calls!(widest, frame)
+        record_calls!(widest, frame, no_method_cache)
         for fact in widest
             index = site_index(known, fact)
             isnothing(index) && continue
@@ -125,10 +145,9 @@ function merge_declared_calls!(calls, walked, interp)
     calls
 end
 
-# Each held method's function as the signature up to its function slot, open after it.
+# Each held method's function as the signature up to its function slot, open after it
 function held_signatures(held)
-    # Types with free variables share hash buckets, so the set compares by identity: equal signatures of plain
-    # functions are one cached object.
+    # Types with free variables share hash buckets, so compare prefixes by identity
     found = Base.IdSet{Type}()
     for method in held
         prefix = callee_prefix(method)
@@ -137,29 +156,194 @@ function held_signatures(held)
     collect(Type, found)
 end
 
-# A callee unknown at its site lands on what the package can hand it: a function or type the source writes as a
-# value, an anonymous function, or a callable object, whose instances any construction yields.
+# Static unknown-callee landings keep value-referenced functions, constructors and callable structs; closures use RTA
 function is_held(method::Method, values)
+    is_keyword_body(method) && return false
     written = written_method(method)
-    signature = split_signature(written.sig)
-    slot = first(signature)
+    slot = first(split_signature(written.sig))
     slot isa Type || return true
     held = type_object_held(slot)
-    holds_type = !isnothing(held)
-    holds_type && return written.name in values
-    slot <: Function || return true
-    can_be_value(written, values)
+    body = declared_datatype(isnothing(held) ? slot : held)
+    if !isnothing(held)
+        name = isnothing(body) ? written.name : nameof(body)
+        return name in values
+    end
+    isnothing(body) && return true
+    is_generated_function_type(body) && return false
+    body <: Function || return true
+    is_generated_name(nameof(body)) || return true
+    written.name in values
+end
+
+# Whether `type` is a package-owned generated closure or local function type (excluding internal keyword bodies)
+function is_owned_closure_type(@nospecialize(type), module_set)
+    is_owned_function_type(type, module_set) || return false
+    body = declared_datatype(type)::DataType
+    is_generated_function_type(body) || return false
+    !has_keyword_body_tag(nameof(body))
+end
+
+const GLOBAL_SKIP_TYPES = Union{Number,AbstractChar,AbstractString,Module,Type,Symbol,Task,Ptr,Nothing,Missing,Enum,
+                                Method,Core.CodeInfo,Core.MethodInstance,Core.CodeInstance}
+
+function push_global_children!(pending, @nospecialize(value::Union{Array,GenericMemory}))
+    element = eltype(value)
+    element <: GLOBAL_SKIP_TYPES && return
+    is_bits = isbitstype(element)
+    for index in eachindex(value)
+        isassigned(value, index) || continue
+        push!(pending, value[index])
+        is_bits && break
+    end
+end
+
+function push_global_children!(pending, @nospecialize(value))
+    isstructtype(typeof(value)) || return
+    for index in 1:nfields(value)
+        isdefined(value, index) || continue
+        push!(pending, getfield(value, index))
+    end
+end
+
+function collect_global_closures(modules, module_set::Set{Module})
+    found = Base.IdSet{Type}()
+    visited = Base.IdSet{Any}()
+    pending = Any[]
+    for mod in modules, name in names(mod; all = true, imported = false)
+        (is_generated_name(name) || name === nameof(mod)) && continue
+        isdefined(mod, name) || continue
+        binding_owner(mod, name) === mod || continue
+        push!(pending, getglobal(mod, name))
+    end
+    while !isempty(pending)   # bounded: visited deduplicates every non-isbits object and isbits types are finite DAGs
+        value = pop!(pending)
+        value isa GLOBAL_SKIP_TYPES && continue
+        kind = typeof(value)
+        value isa Function && is_owned_closure_type(kind, module_set) && push!(found, kind)
+        if !isbitstype(kind)
+            value in visited && continue
+            push!(visited, value)
+        end
+        push_global_children!(pending, value)
+    end
+    collect(Type, found)
+end
+
+# Extracts owned closure types appearing as instantiated values in `type` (skipping `Type{...}` objects)
+function collect_type_closures!(found, @nospecialize(type), module_set::Set{Module})
+    (type isa Type && type !== Union{} && isnothing(type_object_held(type))) || return
+    if type isa Union
+        for member in union_members(type)
+            collect_type_closures!(found, member, module_set)
+        end
+        return
+    end
+    is_owned_closure_type(type, module_set) && push!(found, type)
+    body = declared_datatype(type)
+    isnothing(body) && return
+    for raw in body.parameters
+        param = raw isa Core.TypeofVararg && isdefined(raw, :T) ? raw.T : raw
+        param isa Type || continue
+        closed = has_free_variables(param) ? under_clauses_of(param, type) : param
+        collect_type_closures!(found, closed, module_set)
+    end
+end
+
+# Fallback when `:new` / `:splatnew` inferred as `Any`: read the constructed type off its first operand
+function constructed_closure_type(code, @nospecialize(stmt))
+    expr = stmt isa Expr && stmt.head === :(=) ? stmt.args[2] : stmt
+    expr isa Expr && (expr.head === :new || expr.head === :splatnew) && !isempty(expr.args) || return nothing
+    held = held_type(code, first(expr.args))
+    raw = type_object_held(held)
+    isnothing(raw) && return nothing
+    has_free_variables(raw) ? under_clauses_of(raw, held) : raw
+end
+
+function collect_literal_closures!(found, @nospecialize(stmt::Function), module_set::Set{Module})
+    closure = typeof(stmt)
+    is_owned_closure_type(closure, module_set) && push!(found, closure)
+end
+collect_literal_closures!(found, stmt::QuoteNode, module_set::Set{Module}) =
+    collect_literal_closures!(found, stmt.value, module_set)
+collect_literal_closures!(found, stmt::Core.ReturnNode, module_set::Set{Module}) =
+    isdefined(stmt, :val) && collect_literal_closures!(found, stmt.val, module_set)
+collect_literal_closures!(_found, @nospecialize(_stmt), _module_set::Set{Module}) = nothing
+function collect_literal_closures!(found, stmt::Expr, module_set::Set{Module})
+    for arg in stmt.args
+        collect_literal_closures!(found, arg, module_set)
+    end
+end
+
+function record_frame_closures!(edges, pending, frame, instance::Core.MethodInstance, landings::CallLandings,
+                                rta::RtaState)
+    module_set = landings.module_set
+    found = Type[]
+    collect_type_closures!(found, instance.specTypes, module_set)
+    code = frame.src
+    types = code.ssavaluetypes
+    if types isa Vector
+        for (position, held) in pairs(types)
+            widened = widened_lattice_type(held)
+            (isnothing(widened) || widened === Union{}) && continue
+            stmt = code.code[position]
+            target = widened === Any ? constructed_closure_type(code, stmt) : widened
+            isnothing(target) || collect_type_closures!(found, target, module_set)
+            collect_literal_closures!(found, stmt, module_set)
+        end
+    end
+    for closure in found
+        record_instantiated_closure!(edges, pending, closure, landings, rta)
+    end
+end
+
+function add_targets!(edges, pending, caller::Method, targets, module_set)
+    for (callee, target) in targets
+        add_edge!(edges, caller, callee)
+        enqueue_target!(pending, target, module_set)
+    end
+end
+
+function record_instantiated_closure!(edges, pending, @nospecialize(closure), landings::CallLandings, rta::RtaState)
+    closure in rta.instantiated && return
+    push!(rta.instantiated, closure)
+    for (caller, call) in rta.unknown_sites
+        targets = closure_targets!(landings, call, closure)
+        add_targets!(edges, pending, caller, targets, landings.module_set)
+    end
+end
+
+function record_unknown_site!(edges, pending, caller::Method, call::DataType, landings::CallLandings, rta::RtaState)
+    site = (caller, call)
+    site in rta.unknown_sites && return
+    push!(rta.unknown_sites, site)
+    for closure in rta.instantiated
+        targets = closure_targets!(landings, call, closure)
+        add_targets!(edges, pending, caller, targets, landings.module_set)
+    end
+end
+
+callee_tuple(@nospecialize(func), is_kw::Bool) =
+    is_kw ? Tuple{typeof(Core.kwcall),Any,func,Vararg{Any}} : Tuple{func,Vararg{Any}}
+
+function match_targets(matches)
+    Tuple{Method,Core.MethodInstance}[(written_method(match.method), specialize_match(match)) for match in matches]
+end
+
+function closure_targets!(landings::CallLandings, call::DataType, @nospecialize(closure))
+    key = (call, closure)
+    cached = get(landings.by_closure, key, nothing)
+    isnothing(cached) || return cached
+    prefix = callee_tuple(closure, is_kwcall_signature(call))
+    narrowed = typeintersect(call, prefix)
+    matches = narrowed === Union{} ? Core.MethodMatch[] : known_matches(narrowed, landings.module_set)
+    landings.by_closure[key] = match_targets(matches)
 end
 
 function callee_prefix(method::Method)
     parameters = signature_types(method.sig)
-    if is_kwcall_method(method)
-        func = parameters[3]
-        prefix = Tuple{typeof(Core.kwcall),Any,func,Vararg{Any}}
-    else
-        func = parameters[1]
-        prefix = Tuple{func,Vararg{Any}}
-    end
+    is_kw = is_kwcall_method(method)
+    func = is_kw ? parameters[3] : parameters[1]
+    prefix = callee_tuple(func, is_kw)
     has_free_variables(func) || return prefix
     under_clauses_of(prefix, method.sig)
 end
@@ -198,10 +382,11 @@ function without_frame()
     InstanceExpansion(false, CallFact[], Core.MethodInstance[])
 end
 
-function expand_instance!(edges, typed, pending, instance, landings::CallLandings, interp)
+function expand_instance!(edges, typed, pending, instance, landings::CallLandings, rta::RtaState, interp)
     module_set = landings.module_set
     frame = inference_frame(instance, interp)
     isnothing(frame) && return without_frame()
+    record_frame_closures!(edges, pending, frame, instance, landings, rta)
     targets = called_instances(frame)
     if is_kwcall_method(instance.def)
         body = keyword_body_from(frame)
@@ -212,14 +397,14 @@ function expand_instance!(edges, typed, pending, instance, landings::CallLanding
     caller = written_method(instance.def)
     get!(edges, caller, Set{Method}())
     facts = CallFact[]
-    record_calls!(facts, frame)
-    # The optimizer rewrites `frame.src` in place (`ir_to_codeinf!`, Compiler/src/optimize.jl).
+    record_calls!(facts, frame, landings.no_method)
+    # The optimizer rewrites `frame.src` in place (`ir_to_codeinf!`, Compiler/src/optimize.jl)
     unoptimized = copy(frame.src)
     kept = get!(Vector{Core.CodeInfo}, typed, caller)
     push!(kept, unoptimized)
     code = optimized_code(frame, interp)
     record_resolved!(edges, pending, frame, caller, module_set)
-    isnothing(code) || record_dispatched!(edges, pending, code, instance, caller, landings)
+    isnothing(code) || record_dispatched!(edges, pending, code, instance, caller, landings, rta)
     InstanceExpansion(true, facts, targets)
 end
 
@@ -232,8 +417,7 @@ function called_instances(frame)
     found
 end
 
-# Facts are read at every expanded instance. Merged ones are those an entry reaches through resolved calls, so an
-# instance expanded before its caller resolves it still counts, and a landing no resolved call names does not.
+# Merges call facts across instances reachable through resolved calls, sorted canonically per method
 function merge_reached_calls(entries, recorded, caused, callees)
     counted = reached_expansions(entries, caused, callees)
     calls = Dict{Method,Vector{CallFact}}()
@@ -245,6 +429,9 @@ function merge_reached_calls(entries, recorded, caused, callees)
         for fact in facts
             merge_fact!(dest, fact)
         end
+    end
+    for facts in values(calls)
+        sort!(facts; by = fact -> (fact.file, fact.line, fact.callee, fact.via))
     end
     calls
 end
@@ -273,18 +460,18 @@ function reached_expansions(entries, caused, callees)
 end
 
 # Every call the frame's code writes, read before the optimizer rewrites the statements it describes
-function record_calls!(facts, frame)
+function record_calls!(facts, frame, no_method_cache)
     for position in eachindex(frame.src.code)
         summary = dispatch_summary(frame, position)
         summary.kind == DISPATCH_NONE && continue
         is_matched = summary.kind == DISPATCH_MATCHED
-        fact = is_matched ? call_fact(frame, position, summary) : unknown_fact(frame, position, summary.kind)
+        fact = is_matched ? call_fact(frame, position, summary, no_method_cache) :
+                            unknown_fact(frame, position, summary.kind)
         isnothing(fact) && continue
         merge_fact!(facts, fact)
         # A splat with a member left unknown adds a veto beside what its other members proved
         is_matched && summary.has_unknown_apply || continue
-        veto = veto_fact(fact.file, fact.line, fact.callee, fact.via, fact.is_used)
-        merge_fact!(facts, veto)
+        merge_fact!(facts, veto_fact(fact))
     end
 end
 
@@ -387,8 +574,10 @@ function veto_fact(file, line, callee, via, is_used)
     CallFact(file, line, callee, via, is_used, false, "", false, false, false, false, false, false, false, false, "")
 end
 
+veto_fact(fact::CallFact) = veto_fact(fact.file, fact.line, fact.callee, fact.via, fact.is_used)
+
 # Inference types a call it proved unreachable `Union{}`, which lists no argument types, so it yields no fact
-function call_fact(frame, position, summary::DispatchSummary)
+function call_fact(frame, position, summary::DispatchSummary, no_method_cache)
     signature = dispatch_first_signature(frame, position)
     parameters = signature_types(signature)
     isempty(parameters) && return nothing
@@ -399,7 +588,7 @@ function call_fact(frame, position, summary::DispatchSummary)
     file, line = statement_location(frame.src.debuginfo, frame.linfo, position)
     is_used = is_read(frame, position)
     failing = summary.is_unmatched ? dispatch_failing_text(frame, position) : ""
-    is_stub = summary.is_unmatched && has_no_method(called)
+    is_stub = summary.is_unmatched && has_no_method(no_method_cache, called)
     is_forward = is_keyword && !has_known_names(parameters[2])
     effects = summary.effects
     returned = dispatch_returned_type(frame, position)
@@ -412,10 +601,11 @@ function call_fact(frame, position, summary::DispatchSummary)
              summary.is_generated, is_value, returns)
 end
 
-function has_no_method(@nospecialize(called))
+function has_no_method(cache, @nospecialize(called))
+    cached = get(cache, called, nothing)
+    isnothing(cached) || return cached
     func = function_instance(called)
-    isnothing(func) && return false
-    isempty(methods(func))
+    cache[called] = !isnothing(func) && isempty(methods(func))
 end
 
 function has_known_names(@nospecialize(keywords))
@@ -505,9 +695,8 @@ function record_resolved!(edges, pending, frame, caller, module_set)
     end
 end
 
-# A call left to runtime dispatch can land on each package method its inferred types match. Each is an edge, walked
-# at the types the call holds, so a method reached only through such a call keeps its own calls in the graph.
-function record_dispatched!(edges, pending, code, instance, caller, landings::CallLandings)
+# A runtime-dispatched call adds edges to matching static landings and records unknown-callee sites for RTA
+function record_dispatched!(edges, pending, code, instance, caller, landings::CallLandings, rta::RtaState)
     module_set = landings.module_set
     sptypes = static_parameter_types(instance)
     for (position, stmt) in pairs(code.code)
@@ -516,10 +705,11 @@ function record_dispatched!(edges, pending, code, instance, caller, landings::Ca
         is_inlined_package_call(code, position, module_set) && continue
         call = dispatch_signature(code, sptypes, stmt.args)
         isnothing(call) && continue
-        for (callee, target) in landing_targets!(landings, call)
-            add_edge!(edges, caller, callee)
-            enqueue_target!(pending, target, module_set)
-        end
+        targets = landing_targets!(landings, call)
+        add_targets!(edges, pending, caller, targets, module_set)
+        callee = called_function(call)
+        is_unknown_fn = !is_known_callee(callee) && !(callee <: Type)
+        is_unknown_fn && record_unknown_site!(edges, pending, caller, call, landings, rta)
     end
 end
 
@@ -527,14 +717,8 @@ end
 function landing_targets!(landings::CallLandings, call)
     cached = get(landings.by_call, call, nothing)
     isnothing(cached) || return cached
-    found = Tuple{Method,Core.MethodInstance}[]
-    for match in package_matches(call, landings)
-        callee = written_method(match.method)
-        target = specialize_match(match)
-        push!(found, (callee, target))
-    end
-    landings.by_call[call] = found
-    found
+    matches = package_matches(call, landings)
+    landings.by_call[call] = match_targets(matches)
 end
 
 # The optimizer copies an inlined method's calls into its caller. A package method keeps its own: the walk reaches it
@@ -617,14 +801,15 @@ function called_function(call)
     fieldtype(call, 3)
 end
 
-# The methods dispatch could pick for `call`, kept to those the package defines. A callee is known when its type
-# names one function or type; a `DataType` names none, so a call on it matches what the package holds.
+function is_known_callee(@nospecialize(callee))
+    isnothing(type_object_held(callee)) || return true
+    isconcretetype(callee) && !(callee <: Type)
+end
+
+# Package methods matching `call`: direct lookup for known callees, static held prefixes for unknown callees
 function package_matches(call, landings::CallLandings)
     callee = called_function(call)
-    held = type_object_held(callee)
-    is_type_object = callee <: Type && isnothing(held)
-    is_known = !isnothing(held) || (isconcretetype(callee) && !is_type_object)
-    is_known && return known_matches(call, landings.module_set)
+    is_known_callee(callee) && return known_matches(call, landings.module_set)
     held_matches(call, landings)
 end
 
@@ -639,7 +824,7 @@ function known_matches(call, module_set)
     kept
 end
 
-# Each held signature the call's types admit, matched against that function's own methods, kept to held methods.
+# Each held signature the call's types admit, matched against that function's own methods, kept to held methods
 function held_matches(call, landings::CallLandings)
     kept = Core.MethodMatch[]
     for prefix in landings.prefixes
@@ -653,8 +838,6 @@ function held_matches(call, landings::CallLandings)
     end
     kept
 end
-
-can_be_value(method::Method, values) = is_generated_name(method.name) || method.name in values
 
 called_instance(target::Core.CodeInstance) = target.def
 called_instance(target::Core.MethodInstance) = target
@@ -692,16 +875,17 @@ function add_compiled_edges!(graph::MethodGraph, instances, modules)
     graph
 end
 
-# A function passed into an outside call expands at the specialization that inference compiled for it.
-# When that call compiled none, the method expands at its declared signature.
+# Outside higher-order calls connect only specializations matching the passed callable's type
 function record_passed!(edges, pending, caller, target, module_set)
     is_kwcall_method(target.def) && return
     target.def.module in module_set && return
+    is_captured_variable_query(target.def) && return
     parameters = signature_types(target.specTypes)
     isempty(parameters) && return
     for index in eachindex(parameters)
         index == 1 && continue
-        argument = parameters[index]
+        raw = parameters[index]
+        argument = has_free_variables(raw) ? under_clauses_of(raw, target.specTypes) : raw
         connect_function_type!(edges, pending, caller, argument, module_set)
     end
 end
@@ -715,11 +899,10 @@ function is_owned_function_type(@nospecialize(argument), module_set)
     parentmodule(body) in module_set
 end
 
-function connect_compiled!(edges, pending, caller, owned, module_set)
+function connect_compiled!(edges, pending, caller, owned, @nospecialize(scope), module_set)
     connected = false
     for method in owned
-        compiled = method_instances(method)
-        specs = collect(Core.MethodInstance, compiled)
+        specs = Core.MethodInstance[spec for spec in method_instances(method) if spec.specTypes <: scope]
         isempty(specs) && continue
         connected = true
         connect_method!(edges, pending, caller, method, specs, module_set)
@@ -727,9 +910,9 @@ function connect_compiled!(edges, pending, caller, owned, module_set)
     connected
 end
 
-function connect_declared!(edges, pending, caller, owned, module_set)
+function connect_declared!(edges, pending, caller, owned, @nospecialize(scope), module_set)
     for method in owned
-        instance = declared_instance(method)
+        instance = instance_at(method, scope)
         instances = Core.MethodInstance[instance]
         connect_method!(edges, pending, caller, method, instances, module_set)
     end
@@ -737,14 +920,14 @@ end
 
 function connect_function_type!(edges, pending, caller, @nospecialize(argument), module_set)
     is_owned_function_type(argument, module_set) || return
-    owned = passed_methods(argument, module_set)
-    connected = connect_compiled!(edges, pending, caller, owned, module_set)
+    scope = Tuple{argument, Vararg{Any}}
+    owned = passed_methods(scope, module_set)
+    connected = connect_compiled!(edges, pending, caller, owned, scope, module_set)
     connected && return
-    connect_declared!(edges, pending, caller, owned, module_set)
+    connect_declared!(edges, pending, caller, owned, scope, module_set)
 end
 
-function passed_methods(@nospecialize(argument), module_set)
-    signature = Tuple{argument, Vararg{Any}}
+function passed_methods(@nospecialize(signature), module_set)
     matches = matching_methods(signature)
     found = Method[]
     for match in matches

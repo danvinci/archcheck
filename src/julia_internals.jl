@@ -377,7 +377,13 @@ const KEYWORD_BODY = r"^#[^#]+#kw_body#[0-9]+(?:#[0-9]+)?$"
 """Whether a function or method name is a keyword body lowering built, `#name#kw_body#N`"""
 is_keyword_body_name(name::Symbol) = occursin(KEYWORD_BODY, string(name))
 
+# Lowering tags both top-level and closure keyword bodies with `#kw_body#`
+has_keyword_body_tag(name::Symbol) = occursin("#kw_body#", string(name))
+
 is_keyword_body(method::Method) = is_keyword_body_name(method.name)
+
+# Lowering queries captured variable types via `Core._typeof_captured_variable`, which never calls its argument
+is_captured_variable_query(method::Method) = method.module === Core && method.name === :_typeof_captured_variable
 
 # `Base.method_argnames` lists the name lowering gave each argument slot, the function's own slot first.
 argument_names(method::Method) = Base.method_argnames(method)

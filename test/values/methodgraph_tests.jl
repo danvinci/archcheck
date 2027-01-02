@@ -695,3 +695,170 @@ end
     @test graph.edges[int_method] == Set([int_callee])
     @test graph.edges[string_method] == Set([string_callee])
 end
+
+const RTA_CLOSURES = load_package("RtaClosures", """
+    int_leaf(x::Int) = x + 1
+    str_leaf(x::String) = length(x)
+    dead_leaf(x::Int) = x - 1
+    dispatch_val(k::Int, x::Int) = int_leaf(k + x)
+    dispatch_val(k::String, x::Int) = str_leaf(k) + x
+    apply_fn(f::Function, x::Int) = f(x)
+    function make_reached(k::Int)
+        fns = Function[x -> dispatch_val(k, x)]
+        apply_fn(fns[1], 1)
+    end
+    function make_only(k::Int)
+        Function[x -> dispatch_val(k, x)]
+    end
+    function unreached_maker(k::Int)
+        fns = Function[x -> dead_leaf(x + k)]
+        apply_fn(fns[1], 1)
+    end
+    """)
+
+const GLOBAL_CLOSURES = load_package("GlobalClosures", """
+    vec_leaf(val::Int) = val + 1
+    tuple_leaf(val::Int) = val + 2
+    struct_leaf(val::Int) = val + 3
+    dict_leaf(val::Int) = val + 4
+    deep_leaf(val::Int) = val + 6
+    unheld_leaf(val::Int) = val + 5
+    struct CallbackBox
+        fn::Function
+    end
+    mutable struct ChainNode
+        fn::Union{Nothing,Function}
+        next::Union{Nothing,ChainNode}
+    end
+    function build_deep_chain()
+        node = ChainNode(val -> deep_leaf(val), nothing)
+        for _ in 1:20
+            node = ChainNode(nothing, node)
+        end
+        node
+    end
+    const VEC_HANDLERS = Function[val -> vec_leaf(val)]
+    const TUPLE_HANDLERS = (val -> tuple_leaf(val),)
+    const BOX_HANDLER = CallbackBox(val -> struct_leaf(val))
+    const DICT_HANDLERS = Dict{Symbol,Function}(:a => val -> dict_leaf(val))
+    const DEEP_CHAIN = build_deep_chain()
+    unreached_fn(val::Int) = (item -> unheld_leaf(item))(val)
+    run_any(fn::Function, val::Int) = fn(val)
+    """)
+
+const SCOPED_HIGHER_ORDER = load_package("ScopedHigherOrder", """
+    Core.eval(@__MODULE__, :(module OutsideHO
+        opaque(f) = (f; nothing)
+    end))
+    using .OutsideHO: opaque
+    int_target(x::Int, k::Int) = x + k
+    str_target(x::Int, k::String) = x + length(k)
+    dispatch_target(x::Int, k::Int) = int_target(x, k)
+    dispatch_target(x::Int, k::String) = str_target(x, k)
+    map_with(xs::Vector{Int}, k) = map(x -> dispatch_target(x, k), xs)
+    pass_opaque(k) = opaque(x -> dispatch_target(x, k))
+    """)
+
+const VALUE_NAMES_SCOPE = load_package("ValueNamesScope", """
+    export exported_fn
+    public public_fn
+    struct Holder
+        field_fn::Int
+    end
+    struct DirectBox{T}
+        value::T
+    end
+    local_fn(val::Int) = val + 1
+    field_fn(val::Int) = val + 2
+    kw_fn(val::Int) = val + 3
+    direct_fn(val::Int) = val + 4
+    held_fn(val::Int) = val + 5
+    exported_fn(val::Int) = val + 8
+    public_fn(val::Int) = val + 9
+    module Sub
+        mod_fn(val::Int) = val + 6
+        direct_sub_fn(val::Int) = val + 7
+    end
+    takes_kw(val::Int; kw_fn::Int = 0) = val + kw_fn
+    function exercises(local_fn::Int, holder::Holder)
+        total = local_fn + holder.field_fn + takes_kw(1; kw_fn = 2) + direct_fn(3) + Sub.direct_sub_fn(4)
+        boxed = DirectBox{Int}(total)
+        named = (kw_fn = boxed.value, field_fn = 1)
+        named.kw_fn
+    end
+    const HELD = (held_fn, Sub.mod_fn)
+    dyn(fn, val::Int) = fn(val)
+    """)
+
+@testset "RTA reaches instantiated closures with concrete captures and skips unreached closures" begin
+    pkg = RTA_CLOSURES.pkg
+    graph = graph_of(RTA_CLOSURES, ((pkg.make_reached, Tuple{Int}),))
+    make_reached = only(methods(pkg.make_reached))
+    int_leaf = only(methods(pkg.int_leaf))
+    str_leaf = only(methods(pkg.str_leaf))
+    dead_leaf = only(methods(pkg.dead_leaf))
+    @test reaches_method(graph, make_reached, int_leaf)
+    @test !reaches_method(graph, make_reached, str_leaf)
+    @test !reaches_method(graph, make_reached, dead_leaf)
+
+    # Abstract dispatch site discovered before closure construction still matches via incremental RTA
+    split_entries = ((pkg.apply_fn, Tuple{Function,Int}), (pkg.make_only, Tuple{Int}))
+    split_graph = graph_of(RTA_CLOSURES, split_entries)
+    apply_fn = only(methods(pkg.apply_fn))
+    @test reaches_method(split_graph, apply_fn, int_leaf)
+    @test !reaches_method(split_graph, apply_fn, str_leaf)
+    @test !reaches_method(split_graph, apply_fn, dead_leaf)
+end
+
+@testset "closures held in module globals are reached by abstract Function calls" begin
+    pkg = GLOBAL_CLOSURES.pkg
+    graph = graph_of(GLOBAL_CLOSURES, ((pkg.run_any, Tuple{Function,Int}),))
+    run_any = only(methods(pkg.run_any))
+    for leaf in (pkg.vec_leaf, pkg.tuple_leaf, pkg.struct_leaf, pkg.dict_leaf, pkg.deep_leaf)
+        leaf_method = only(methods(leaf))
+        @test reaches_method(graph, run_any, leaf_method)
+    end
+    unheld_method = only(methods(pkg.unheld_leaf))
+    @test !reaches_method(graph, run_any, unheld_method)
+end
+
+@testset "higher-order passing filters compiled specializations and preserves capture types" begin
+    pkg = SCOPED_HIGHER_ORDER.pkg
+    # Compile the String-capture specialization first so the closure's specialization list holds an unrelated type
+    Base.invokelatest(pkg.map_with, [1], "abc")
+    Base.invokelatest(pkg.map_with, [1], 2)
+    compiled_graph = graph_of(SCOPED_HIGHER_ORDER, ((pkg.map_with, Tuple{Vector{Int},Int}),))
+    map_with = only(methods(pkg.map_with))
+    int_target = only(methods(pkg.int_target))
+    str_target = only(methods(pkg.str_target))
+    @test reaches_method(compiled_graph, map_with, int_target)
+    @test !reaches_method(compiled_graph, map_with, str_target)
+
+    # An outside call that never compiled the closure falls back to specializing on the passed capture type
+    declared_graph = graph_of(SCOPED_HIGHER_ORDER, ((pkg.pass_opaque, Tuple{Int}),))
+    pass_opaque = only(methods(pkg.pass_opaque))
+    @test reaches_method(declared_graph, pass_opaque, int_target)
+    @test !reaches_method(declared_graph, pass_opaque, str_target)
+end
+
+@testset "scoped value_names excludes locals, field reads, keyword labels and direct callees" begin
+    pkg = VALUE_NAMES_SCOPE.pkg
+    entries = ((pkg.dyn, Tuple{Any,Int}), (pkg.exercises, Tuple{Int,pkg.Holder}))
+    graph = graph_of(VALUE_NAMES_SCOPE, entries)
+    dyn = only(methods(pkg.dyn))
+    landed = get(graph.edges, dyn, Set{Method}())
+    held_method = only(methods(pkg.held_fn))
+    mod_method = only(methods(pkg.Sub.mod_fn))
+    exported_method = only(methods(pkg.exported_fn))
+    public_method = only(methods(pkg.public_fn))
+    @test held_method in landed
+    @test mod_method in landed
+    @test exported_method in landed
+    @test public_method in landed
+    for excluded in (pkg.local_fn, pkg.field_fn, pkg.kw_fn, pkg.direct_fn, pkg.Sub.direct_sub_fn)
+        excluded_method = only(methods(excluded))
+        @test !(excluded_method in landed)
+    end
+    box_methods = Set(methods(pkg.DirectBox))
+    @test isdisjoint(landed, box_methods)
+end
