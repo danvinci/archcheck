@@ -42,6 +42,7 @@ struct NameRead
     in_type_annotation::Bool                  # in a type definition's head or field type annotation, outside calls
     is_naming::Bool                           # an `export` or `public` entry or a docstring's subject: names, reads nothing
     is_quoted::Bool                           # a quoted symbol, which names a binding without reading it
+    is_callee::Bool                           # directly called as the head of a call or dotcall
 end
 
 is_member(read::NameRead) = !isnothing(read.qualifier)

@@ -796,56 +796,18 @@ function build_source_index(parses::Parses, src_root::AbstractString; entry_dirs
     source_index(build)
 end
 
-# The node naming what a call calls: its operator token, the member of a dotted name, a type application's type,
-# or the bare name. Every other identifier in the call is a value it passes.
-function callee_node(call)
-    children = child_nodes(call)
-    child_count(children) == 0 && return nothing
-    if is_operator_call(call)
-        JS.is_prefix_op_call(call) && return first(children)
-        index = findfirst(operator_token, children)
-        return isnothing(index) ? nothing : children[index]
-    end
-    head = first(children)
-    kind = JS.kind(head)
-    (kind == K"curly" || kind == K".") || return head
-    parts = child_nodes(head)
-    isnothing(parts) && return head
-    kind == K"curly" ? first(parts) : last(parts)
-end
-
-# The nodes `node` writes without holding a value: a call's callee, the type an annotation declares, a struct's header.
-function unheld_nodes!(unheld, node)
-    kind = JS.kind(node)
-    if kind == K"call" || kind == K"dotcall"
-        callee = callee_node(node)
-        isnothing(callee) || push!(unheld, callee)
-        return unheld
-    end
-    (kind == K"::" || kind == K"struct") || return unheld
-    children = child_nodes(node)
-    child_count(children) == 0 && return unheld
-    declared = kind == K"::" ? last(children) : first(children)
-    for inner in walk_nodes(declared)
-        push!(unheld, inner)
-    end
-    unheld
-end
-
-# Names written anywhere but as a callee or a declared type: stored, passed, returned, exported, or read by an entry
-# script. A function or type called through a value unknown at its call site was written as one of these.
+# Free names written in value positions, excluding locals, annotations, naming forms, quotes and direct callees
 function value_names(index::SourceIndex)
     names = Set{Symbol}()
-    for file in index.files
-        unheld = Base.IdSet{JS.SyntaxNode}()
-        for node in walk_nodes(file.tree)
-            unheld_nodes!(unheld, node)
+    for file in index.files, read in file.scan.reads
+        is_skipped = is_local_read(read) || read.in_signature || read.in_type_annotation ||
+                     read.is_naming || read.is_quoted || read.is_callee
+        is_skipped && continue
+        if is_member(read)
+            through = read.through
+            (!isnothing(through) && isnothing(bound_module(through, read.name))) || continue
         end
-        for node in walk_nodes(file.tree)
-            node in unheld && continue
-            name = node_symbol(node)
-            isnothing(name) || push!(names, name)
-        end
+        push!(names, read.name)
     end
     union!(names, index.external)
 end

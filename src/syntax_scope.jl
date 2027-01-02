@@ -29,7 +29,7 @@ end
 
 # Assignments and nested method names in this scope. A nested scope keeps its own names, and code `@eval` runs
 # binds globals.
-function collect_scope_assigns!(bound, node)
+function collect_scope_assigns!(bound::Assigned, node)
     is_eval_macro(node) && return
     if is_method_form(node)
         children = child_nodes(node)
@@ -54,9 +54,8 @@ function collect_scope_assigns!(bound, node)
     end
     if kind == K"local"
         isnothing(children) && return
-        declared = local_names(bound)
         for child in children
-            _argname!(declared, child)
+            _argname!(bound.declared, child)
         end
         return
     end
@@ -89,10 +88,6 @@ end
 
 # A list of nodes keeps each binding's identifier itself.
 declare!(nodes::Vector{JS.SyntaxNode}, node) = push!(nodes, node)
-
-# A `local` line declares into its own set where the scope's statements keep one apart.
-local_names(found::Assigned) = found.declared
-local_names(bound) = bound
 
 # The bindings a nested scope holds: the scope around it, its own binders, and its body's assignments.
 function nested_bound(outer::Bindings, extra::Bindings, body::JS.SyntaxNode)

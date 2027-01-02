@@ -108,7 +108,7 @@ function note_free_name!(walk::CodeWalk, node, scope, is_naming = false)
     line = source_line(node)
     is_quoted = is_lone_quote(node)
     read = NameRead(name, nothing, nothing, nothing, scope.target, scope.method, line, scope.in_signature,
-                    scope.in_type_annotation, is_naming, is_quoted)
+                    scope.in_type_annotation, is_naming, is_quoted, scope.in_callee)
     push!(walk.scan.reads, read)
 end
 
@@ -119,7 +119,7 @@ function note_local_read!(walk::CodeWalk, node, name, binding, scope)
     walk.scan.resolved[node] = binding
     line = source_line(node)
     read = NameRead(name, binding, nothing, nothing, scope.target, scope.method, line, scope.in_signature,
-                    scope.in_type_annotation, false, false)
+                    scope.in_type_annotation, false, false, scope.in_callee)
     push!(walk.scan.reads, read)
 end
 
@@ -145,6 +145,6 @@ function note_member!(walk::CodeWalk, scope, dot, qualifier, member, is_naming)
     end
     line = source_line(dot)
     read = NameRead(member, nothing, qualifier, through, scope.target, scope.method, line, scope.in_signature,
-                    scope.in_type_annotation, is_naming, false)
+                    scope.in_type_annotation, is_naming, false, scope.in_callee)
     push!(walk.scan.reads, read)
 end

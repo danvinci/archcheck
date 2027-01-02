@@ -50,11 +50,12 @@ struct ScanScope
     method::Union{Nothing,JS.SyntaxNode}    # outermost method, macro or closure form around the node
     in_signature::Bool                      # the node sits in a signature's annotations, run where the method is defined
     in_type_annotation::Bool                # the node sits in a type definition's head or field type, outside calls
+    in_callee::Bool                         # the node sits in the direct callee head of a call or dotcall
 end
 
 # A scope at the top of a walk: no locals, no loop, no method around it.
 function opening_scope(target, depth, site)
-    ScanScope(target, Bindings(), depth, 0, site, false, nothing, false, false)
+    ScanScope(target, Bindings(), depth, 0, site, false, nothing, false, false, false)
 end
 
 is_type_form(kind) = kind == K"struct" || kind == K"abstract" || kind == K"primitive"
@@ -110,7 +111,7 @@ end
 # The scope inside a method form: the outermost form stays the method every read inside it belongs to.
 function retarget(scope::ScanScope, target, bound, form)
     method = isnothing(scope.method) ? form : scope.method
-    ScanScope(target, bound, scope.depth + 1, scope.loop_depth, scope.site, false, method, scope.in_signature, false)
+    ScanScope(target, bound, scope.depth + 1, scope.loop_depth, scope.site, false, method, scope.in_signature, false, false)
 end
 
 function entered_scope(walk, scope, node, index, depth, fn_depth)
@@ -118,30 +119,30 @@ function entered_scope(walk, scope, node, index, depth, fn_depth)
     open_bindings!(walk, scope.bound, bound, scope)
     discarded = child_discarded(node, index, scope.discarded)
     ScanScope(scope.target, bound, fn_depth, depth, scope.site, discarded, scope.method, scope.in_signature,
-              scope.in_type_annotation)
+              scope.in_type_annotation, false)
 end
 
 function entered_scope(walk, scope, node, index)
     entered_scope(walk, scope, node, index, scope.loop_depth, scope.depth)
 end
 
-function read_scope(scope, bound)
+function read_scope(scope, bound, in_callee::Bool = false)
     ScanScope(scope.target, bound, scope.depth, scope.loop_depth, scope.site, false, scope.method, scope.in_signature,
-              scope.in_type_annotation)
+              scope.in_type_annotation, in_callee)
 end
 
 function signature_scope(scope, bound)
-    ScanScope(scope.target, bound, scope.depth, scope.loop_depth, scope.site, false, scope.method, true, false)
+    ScanScope(scope.target, bound, scope.depth, scope.loop_depth, scope.site, false, scope.method, true, false, false)
 end
 
 function type_annotation_scope(scope, bound)
     ScanScope(scope.target, bound, scope.depth, scope.loop_depth, scope.site, false, scope.method, scope.in_signature,
-              true)
+              true, false)
 end
 
 function executable_scope(scope)
     ScanScope(scope.target, scope.bound, scope.depth, scope.loop_depth, scope.site, false, scope.method,
-              scope.in_signature, false)
+              scope.in_signature, false, false)
 end
 
 function walk_iteration!(scan, node::JS.SyntaxNode, scope)
@@ -271,20 +272,30 @@ function scope_plain!(scan, node, scope)
 end
 
 function scope_dot!(scan, node, scope, is_naming = false)
-    walked = walk_dot_base!(child -> walk_scoped!(scan, child, scope), node)
+    qualifier_scope = scope.in_callee ? read_scope(scope, scope.bound) : scope
+    walked = walk_dot_base!(child -> walk_scoped!(scan, child, qualifier_scope), node)
     if !walked
         scope_plain!(scan, node, scope)
         return
     end
     children = child_nodes(node)
-    # A spliced member, `a.$name`, reads the name it splices.
+    # A spliced member, `a.$name`, reads the name it splices
     if JS.kind(children[2]) == K"$"
-        walk_scoped!(scan, children[2], scope)
+        walk_scoped!(scan, children[2], qualifier_scope)
         return
     end
     member = named_symbol(children[2])
     isnothing(member) && return
     note_member!(scan, scope, node, children[1], member, is_naming)
+end
+
+function scope_curly!(scan, node, scope)
+    children = child_nodes(node)
+    isnothing(children) && return
+    for index in eachindex(children)
+        child_scope = index == 1 && scope.in_callee ? scope : entered_scope(scan, scope, node, index)
+        walk_scoped!(scan, children[index], child_scope)
+    end
 end
 
 # A method nested in a method already on `scope.site` gets its own form.
@@ -378,7 +389,7 @@ function method_scope(walk::CodeWalk, scope, node, children)
     receiver = callable_receiver(signature)
     bound = isnothing(receiver) ? scope.bound : Bindings()
     method = isnothing(scope.method) ? node : scope.method
-    ScanScope(owner, bound, scope.depth + 1, 0, site, false, method, scope.in_signature, false)
+    ScanScope(owner, bound, scope.depth + 1, 0, site, false, method, scope.in_signature, false, false)
 end
 
 function scope_method!(walk::CodeWalk, node, scope)
@@ -465,7 +476,7 @@ function scope_type!(walk::CodeWalk, node, scope)
         target = name
     end
     inner = ScanScope(target, scope.bound, scope.depth + 1, scope.loop_depth, scope.site, false, scope.method,
-                      scope.in_signature, false)
+                      scope.in_signature, false, false)
     noted = type_annotation_scope(inner, inner.bound)
     walk_scoped!(walk, children[1], noted)
     is_struct = JS.kind(node) == K"struct"
@@ -601,6 +612,26 @@ function scope_assign!(scan, node, scope)
     walk_scoped!(scan, children[2], rhs)
 end
 
+function callee_index(node, count::Int)
+    JS.is_infix_op_call(node) && return 2
+    JS.is_postfix_op_call(node) && return count
+    1
+end
+
+# The node naming what a call calls: its operator token, a dotted member, a type application's head, or the bare name
+function callee_node(call)
+    children = child_nodes(call)
+    count = child_count(children)
+    count == 0 && return nothing
+    head = children[callee_index(call, count)]
+    is_operator_call(call) && return head
+    kind = JS.kind(head)
+    (kind == K"curly" || kind == K".") || return head
+    parts = child_nodes(head)
+    isnothing(parts) && return head
+    kind == K"curly" ? first(parts) : last(parts)
+end
+
 function scope_call!(scan, node, scope)
     kind = JS.kind(node)
     is_call = kind == K"call" || kind == K"dotcall"
@@ -610,13 +641,23 @@ function scope_call!(scan, node, scope)
     end
     note_free_name!(scan, node, call_scope)
     arguments = read_scope(call_scope, call_scope.bound)
-    walk_value_children!(child -> walk_scoped!(scan, child, arguments), node)
+    is_call || return walk_value_children!(child -> walk_scoped!(scan, child, arguments), node)
+    children = child_nodes(node)
+    isnothing(children) && return
+    head_index = callee_index(node, length(children))
+    callee = read_scope(call_scope, call_scope.bound, true)
+    for (index, child) in enumerate(children)
+        child_scope = index == head_index ? callee : arguments
+        walk_scoped!(scan, value_child(child), child_scope)
+    end
 end
 
 function walk_scoped!(scan, node, scope)
     kind = JS.kind(node)
     if kind == K"."
         scope_dot!(scan, node, scope)
+    elseif kind == K"curly"
+        scope_curly!(scan, node, scope)
     elseif is_method_form(node)
         scope_method!(scan, node, scope)
     elseif kind == K"macro"
