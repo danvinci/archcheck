@@ -1,8 +1,8 @@
 # ArchCheck
 
-ArchCheck is an opinionated gate that finds layering, boundary, ownership, and inference faults in Julia packages using the language's own loader and compiler.
+Layering, boundary, ownership, and inference faults in Julia packages.
 
-Every finding states a fact proved by the package's source, Julia's load record, or compiler inference. Nothing rests on a score, threshold, or confidence tier: fix a finding or report it to ArchCheck as a bug.
+ArchCheck runs inside your test suite (and in `precompile.jl` if you want a red gate to fail `using`). Every finding is a fact proved by Julia's loader, reflection, lowered IR, or compiler inference. There are no scores, thresholds, or confidence tiers: fix a finding, allowlist it explicitly (unused allowances fail), or report it as a bug. Requires Julia 1.14+.
 
 ## Quickstart
 
@@ -10,99 +10,165 @@ Every finding states a fact proved by the package's source, Julia's load record,
 using Pkg; Pkg.add(url = "https://github.com/danvinci/archcheck")
 ```
 
-In `test/runtests.jl`:
+In `test/runtests.jl` (run with `julia --threads=auto --project -e 'using Pkg; Pkg.test()'`):
 
 ```julia
 using ArchCheck, MyPackage
+
 ArchCheck.gate(MyPackage)
 ```
 
-`gate` parses `src/` once and runs the default checks. It prints findings new since the last run and writes every finding as a JSON line to `test/out/architecture.jsonl`; pass `sarif_path` to also write a SARIF 2.1.0 log (or call `emit_sarif` directly). Any finding of an error kind throws; pass `error_kinds = (:dead_code,)` to promote advisory kinds. ArchCheck requires Julia 1.14 or later.
-
-File parsing and static checks run in parallel when Julia starts with multiple threads, producing byte-identical findings at any thread count. `Pkg.test` inherits the parent's thread count, so run `julia --threads=auto --project -e 'using Pkg; Pkg.test()'`.
-
-## What it checks
-
-By default (`ArchCheck.CHECKS`), the gate enforces ten invariants:
-
-- **Every source file is loaded code** (`Corpus`). Every file parses, and loaded code includes every file under `src/`. Include paths and target modules come from Julia's package cache; without a cache, the gate follows literal includes in active branches and flags missing files, computed paths, and unincluded modules.
-- **Dependencies follow load order** (`ModuleBackEdges`, `ModuleCycles`, `FileBackEdges`, `Sinkable`, `FileSinkable`). Modules and files depend only on code loaded earlier, with no cycles. Passing `strict = true` holds nested modules to the same order toward enclosing modules. Definitions that depend only on lower layers report as `Sinkable` or `FileSinkable`.
-- **Modules meet through published names** (`ReachesInternal`, `DeclaredModules`, `ForeignFields`). Source files, entry scripts, and unloaded extensions reach outside modules (Base and Core included) only through exported or `public` names. Each package module declares every sibling it reaches with `using` or `import`, and reads no field of another module's struct (`ForeignFields(dirs = ["scripts"])` extends field checks to indexed entry scripts). Own-package internal reads report as `reaches_own_internal`, external ones as `reaches_internal`; `ReachesInternal(allowed = (Base.Compiler, Base => (:RefValue,), "src/boundary.jl" => Base.Docs))` permits deliberate reads (whole-package or scoped to a file or directory prefix) and flags unused named or path-scoped entries as `stale_allowance`.
-- **Imports are explicit and used** (`ImportedNames`). External names arrive through explicit import lists, and every imported binding is read, including methods defined on it.
-- **Methods extend owned types or functions** (`ModulePiracy`). Methods on outside functions take at least one package-owned argument type; `strict = true` enforces ownership per module, and `allowed` accepts companion modules treated as own or `(file, symbol)` sites (unused entries report `stale_allowance`).
-- **Exports and globals are owned, defined, and used** (`OwnerUniqueness`, `StaleExports`, `BlanketExports`, `VisibilityWidening`, `DeadCode`, `UndefinedGlobals`). Each exported or `public` name has a live definition, each exported name has one owner with no wholesale exports, and modules do not re-export or publish another module's binding at a wider visibility than its owner (`strict = true` includes enclosing parent modules); names marked only `public` are distinct from exports. Every package function is reached from an entry point (exports and `public` names count unless `public_is_entry = false`), and lowered methods read no undefined `GlobalRef` in their own module.
-- **Types and dispatch stay concrete** (`AbstractFields`, `OpenReturns`, `BoxedCaptures`, `TypeBranches`, `UnboundTypeParameters`). Struct fields hold concrete types, judged per container element type and union member (`AbstractFields(allowed = (("src/parts.jl", :Assembly, :parts),))` permits deliberate open fields). Declared return types on Base and Core containers or records name their element types (`OpenReturns`). Closures box no captured local (`BoxedCaptures`), methods avoid runtime type tests on specialized parameters or multi-branch `if`/`elseif` type-test chains on locals (`TypeBranches`), and methods leave no read `where` type parameter unbound (`UnboundTypeParameters`).
-- **Package dependencies are used and bounded** (`StaleDeps`, `DepsCompat`). Every `[deps]` entry outside `[weakdeps]` is imported in `src/` or recorded in package `requires`, and `julia`, `[deps]`, `[weakdeps]`, and `[extras]` declare `[compat]` bounds outside `[sources]` and stdlibs (`allowed` entries are checked for `stale_allowance`).
-- **Every binding is read** (`UnusedBindings`: `unused_argument`, `unused_local`, `ignored_parameter`). Named arguments and locals are read, and no positional slot is ignored across every method of a function under one declared type. Leading `_` names, single-`throw` stubs, and names referenced by macro expansions are exempt.
-- **Shapes and idioms stay simple** (`TupleReturns`, `TupleIterations`, `PairwiseConcat`, `ConstantKeyNamedTuples`, `ExpressionClones`, `LiteralTableClones`, `StorageOverloads`, `CartesianBreaks`, `SplitRecords`). Functions avoid bare tuples of three or more slots, `Iterators.flatten` over `Tuple` or `NamedTuple`, pairwise concatenation via `reduce(vcat/hcat, ...; init = ...)` or `foldl`/`foldr`, `NamedTuple(...)` over a comprehension or generator with a constant key, duplicated expressions or statement sequences across methods, `const` literal tables copied from `src/` into entry scripts, identical methods specialized on multiple array storage types, `break` statements inside multi-iterator `for a in A, b in B` loops, and one record split across several array arguments that a method grows together.
-
-Configured rules join through `checks = (ArchCheck.CHECKS..., ...)`:
-
-| Check | What it flags |
-|---|---|
-| `CallerAllowlist` | Reference to a listed symbol or resolved object (such as `Core.getfield`) outside its allowed definitions (or in load-time code), cited at first use; `dirs` extends checking to indexed entry scripts. |
-| `Independent` | Reference between modules declared independent. |
-| `DeclaredExtensions` | Method on another module's function left non-`public` by its owner or undocumented everywhere. |
-| `ReaderSet` | Concrete subtype missing a method for a required reader. |
-| `OptAnalysis` | Listed entry call whose inferred code performs runtime dispatch or boxes a local. |
-| `InferredCalls` | Call matching no method at inferred argument types (`failing_call`), or a discarded pure non-throwing call (`dropped_value`). |
-| `NamedTupleCrossings` | Top-level function returning a named tuple literal or `NamedTuple(...)` call that is exported or `public`, nests another named tuple across files, or is kept by another file without immediate destructuring (`allowed` permits exceptions). |
-| `NamedTupleFields` | Concrete struct field whose declared type stores a `NamedTuple` (`allowed` permits exceptions). |
-| `SentinelReturns` | Exported or `public` function returning a literal sentinel (`nothing`, `Inf`, `-Inf`, `NaN`, `missing`), optionally scoped to module subtrees; `include_private = true` also checks private functions with mixed or non-`nothing` sentinels (`allowed` permits exceptions). |
-| `CatchBlocks` | `try ... catch` block intercepting exceptions (pure `try ... finally` stays quiet), reporting `binds` and `rethrows`, optionally scoped to module subtrees (`allowed` permits exceptions). |
-| `FileWrites` | Write/append `open`, path-targeted `write`, `mktemp`, `mktempdir`, `mv`, `cp`, and path `pipeline` outside configured `stagers`, `allowed`, and `exempt_dirs`, with optional indexed `dirs`. |
-| `MutableStructs` | Concrete `mutable struct` defined by the package, reporting its non-`const` field count, optionally scoped to module subtrees (`allowed` permits exceptions). |
-| `MutableGlobals` | Defined non-`const` module binding owned by the package, reporting its declared binding type, optionally scoped to module subtrees (`allowed` permits exceptions). |
-| `DynamicNamedTuples` | Read value of an unparameterized one-argument `NamedTuple(itr)` call without a type assertion (`allowed` permits exceptions). |
-| `OpenAssertions` | Type assertion in a method body naming a parametric concrete type without its parameters (such as `::Vector` or `::Wrapper`). |
-| `UnreadWaits` | Discarded `fetch`, task `wait` resolved through `entries`, `fetch`/`wait` passed to an unread call or `foreach`, or an `@sync` block. |
-| `UntypedTaskResults` | Read value of `fetch(t)`, `fetch.(ts)`, `map(fetch, ts)`, or `asyncmap(...)` without a type assertion or typed comprehension. |
-| `UntypedParses` | `JSON.parse` or `JSON.parsefile` call with no target type. |
-| `UntypedInvokelatest` | Read value of `Base.invokelatest` (call or broadcast) without a type assertion or typed comprehension (`allowed` permits exceptions). |
-| `UntypedNospecializeCalls` | Read value of a call or broadcast to a method's own `@nospecialize` parameter without a type assertion or typed comprehension (`allowed` permits exceptions). |
-| `ClosureArguments` | Inline closure (`do`, `->`, `function (...)`, including `let`/`begin` wrappers) or local closure binding passed as a positional argument to a configured callee such as `ForwardDiff.derivative` (`allowed` permits exceptions). |
-| `ClosureNamedTuples` | Named tuple literal holding a closure in a field (written inline or through a local) that a function returns, passes to a call, or stores outside its locals (`allowed` permits exceptions). |
-| `UnionTupleSignatures` | Tuple parameter, keywords included, whose `Union`, abstract or unparameterized slots admit `max_combinations` (default 8) or more combinations of concrete types, with no `@nospecialize` (`allowed` permits exceptions). |
-| `SpecializationBudget` | Definition a `workload` left compiled at more than `limit` (default 6) distinct signatures (`allowed` permits exceptions). |
-| `UntypedValues` | Empty `[]`, `Dict()`, `Set()`, or `IdDict()` literal with no element type, in `src/` and any directory listed in `dirs`. |
-| `WrittenAny` | Explicit `Any` written outside quoted code, including `<:Any` and `>:Any` type bounds, in `src/` and any directory listed in `dirs`. |
-| `StringPayloads` | `Dict{String,V}` type with a non-`String` value type, in `src/` and any directory listed in `dirs`. |
-| `GeneratorTuples` | `Tuple(x)` over a generator or comprehension where inference cannot determine tuple length. |
-| `GeneratorReturns` | Top-level function returning a generator directly. |
-| `ImportAllowlist` | Reference from a listed module's subtree to a package module outside its allowed subtrees (unused entries report `stale_allowance`). |
-| `TakerAllowlist` | Method taking a closed type (or subtype/instance of it) outside the type's allowed definitions (`stale_allowance` on unused entries). |
-| `HolderAllowlist` | Struct field storing a closed type (directly, as element, or as parameter) outside allowed holders (`stale_allowance` on unused entries). |
-| `OwnTypeMethods` | Method defined by a listed module on its own function taking no argument or a foreign argument type. |
-| `PublicDocstrings` | Public or exported type, function, or constant owned by the package without a non-empty docstring (enum values are covered by their type), plus optional wording checks (`max_length`, `single_line`, `allow_trailing_period`, `forbidden_chars`). |
-| `SameFields` | Group of two or more concrete package structs declaring at least two fields with the same set of field names (`allowed` lists deliberate groups; unused or mismatched groups report `stale_allowance`). |
-| `MethodAmbiguities` | Pair of methods matching a common call where neither is more specific, scoped to the package, `Base`, `Core`, and transitive dependencies (`ambiguous_bottom` and `allowed` with `stale_allowance`). |
-| `ZeroAllocs` | Listed entry call whose LLVM IR allocates, dynamically dispatches, or calls an allocating runtime helper (`ignore_throw = true` by default; optional `AllocCheck` package extension loaded via `using AllocCheck`). |
-| `JETCalls` | Listed entry call with an inference error reported by `JET.report_call` under `mode` (`:basic`, `:sound`, or `:typo`) and `target_modules` (optional `JET` package extension loaded via `using JET`). |
-
-## Declared values
-
-Register expensive or meaning-bearing values with `Derived(producer; key, cache, readers, converters)` and pass `gate(MyPackage; derived = (...))`. The gate checks that one function produces each value (`OneProducer`), its key identifies one evaluation (`CacheKeys`), callers go through the cache (`CachedCalls`), and only declared readers consume it (`DerivedReaders`).
-
-## Methods a run never compiled
-
-`UnreachedMethods` lists every package method left uncompiled after a `workload` runs:
+Configured call (adding opt-in checks, promoting advisories to errors, and checking compiled reach over the test run):
 
 ```julia
 ArchCheck.gate(MyPackage;
-    checks = (ArchCheck.CHECKS..., UnreachedMethods()),
-    workload = () -> MyPackage.main())
+    checks = (ArchCheck.CHECKS..., MethodAmbiguities(), UnreachedMethods()),
+    error_kinds = (:dead_code, :stale_dep),
+    workload = PriorRun(),
+)
 ```
 
-To reuse the test suite itself as the workload, run the gate at the end of `test/runtests.jl` with `PriorRun()`:
+`gate` parses `src/` once in parallel (byte-identical at any thread count), writes JSONL to `test/out/architecture.jsonl` (pass `sarif_path` to also write SARIF for GitHub Code Scanning), prints the delta against the last run, and throws on any error finding:
+
+```text
+architecture   2 findings   new 2   fixed 1   standing 0
+
+  NEW
+    [x] Solver      stale_export    src/Solver.jl:1:old_api  -  exported name is never defined
+    [ ] Solver      foreign_field   src/solver.jl:42:State.Box.secret  -  reads a field of a struct another module owns
+                        receiver box  declared field
+
+  standing error      stale_export 1
+  standing advisory   foreign_field 1
+```
+
+## Alongside other Julia tools
+
+ArchCheck depends only on `JSON` and covers the provable checks of `Aqua` (`StaleExports`, `ModulePiracy`, `UnboundTypeParameters`, `StaleDeps`, `DepsCompat`, `MethodAmbiguities`) and `ExplicitImports` (`ImportedNames`, `ReachesInternal`, `DeclaredModules`) natively on its single parse, while adding layering, field privacy, ownership, and value-flow checks. Optional `[weakdeps]` extensions integrate `AllocCheck` (`ZeroAllocs`) and `JET` (`JETCalls`) when those packages are loaded.
+
+## Checks
+
+Default checks run in `ArchCheck.CHECKS`; add opt-in checks through `gate(...; checks = (ArchCheck.CHECKS..., ...))`. Checks that take `allowed` fail with `stale_allowance` when an allowance goes unused.
+
+### Layering and load order
+
+| Check | Mode | Flags |
+|---|---|---|
+| `Corpus` | default | Missing, unparseable, or unincluded files under `src/`. |
+| `ModuleBackEdges` | default | References to modules loaded later (`strict = true` includes parent modules). |
+| `ModuleCycles` | default | Dependency cycles between modules (`strict = true` includes parent modules). |
+| `FileBackEdges` | default | References to definitions in files included later. |
+| `Sinkable` | default | Definitions that only use lower-ranked modules and can move down. |
+| `FileSinkable` | default | Definitions that only use earlier-included files and can move earlier. |
+| `Independent` | opt-in | References between modules declared independent. |
+
+### Boundaries and interfaces
+
+| Check | Mode | Flags |
+|---|---|---|
+| `ReachesInternal` | default | Uses of non-public names in outside or sibling modules (`allowed` accepts file/dir prefixes). |
+| `DeclaredModules` | default | Cross-module references without an explicit `using` or `import`. |
+| `ImportedNames` | default | Implicit or unused imports from outside modules. |
+| `ForeignFields` | default | Reads of struct fields owned by another module (`dirs` adds entry scripts). |
+| `ModulePiracy` | default | Methods on outside functions with no package-owned argument (`strict`, `allowed`). |
+| `VisibilityWidening` | default | Re-exporting or publishing another module's binding at wider visibility (`strict`). |
+| `BlanketExports` | default | Wholesale exports built with `names(...; all = true)`. |
+| `DeclaredExtensions` | opt-in | Methods on another module's function left non-public or undocumented. |
+| `PublicDocstrings` | opt-in | Exported or `public` bindings without docstrings (plus optional wording rules). |
+| `CallerAllowlist` | opt-in | Calls to a guarded symbol outside allowed definitions or directories. |
+| `ImportAllowlist` | opt-in | References from a module subtree to modules outside its allowed list. |
+| `TakerAllowlist` | opt-in | Methods accepting a closed type outside allowed definitions. |
+| `HolderAllowlist` | opt-in | Struct fields storing a closed type outside allowed structs. |
+| `OwnTypeMethods` | opt-in | Methods on a module's own function that take no type owned by that module. |
+| `FileWrites` | opt-in | Raw file writes, opens, moves, copies, temps, and path pipelines outside configured stagers. |
+| `NamedTupleCrossings` | opt-in | Public or cross-file functions returning named tuples that callers keep without destructuring. |
+| `SentinelReturns` | opt-in | Exported or `public` functions returning `nothing`, `Inf`, `NaN`, or `missing` (`include_private`). |
+| `CatchBlocks` | opt-in | `try ... catch` blocks (`try ... finally` is ignored). |
+| `ReaderSet` | opt-in | Concrete subtypes missing a required method. |
+
+### Ownership, dependencies, and dead code
+
+| Check | Mode | Flags |
+|---|---|---|
+| `OwnerUniqueness` | default | Two modules exporting the same name with different bindings (`strict`). |
+| `StaleExports` | default | Exported or `public` names with no definition. |
+| `DeadCode` | default | Package functions unreachable from exports or `public` entries. |
+| `UnusedBindings` | default | Unread arguments, locals, and positional slots ignored across every method. |
+| `UndefinedGlobals` | default | Lowered methods reading an undefined global in their own module. |
+| `StaleDeps` | default | `[deps]` outside `[weakdeps]` neither imported in `src/` nor recorded in cache `requires`. |
+| `DepsCompat` | default | Missing `[compat]` bounds for `julia`, `[deps]`, `[weakdeps]`, or `[extras]` (skips `[sources]` and stdlibs). |
+| `OneProducer` | default | Multiple functions producing the same `Derived` value. |
+| `CacheKeys` | default | `Derived` cache keys that do not identify a single evaluation. |
+| `CachedCalls` | default | Callers bypassing the declared cache for a `Derived` value. |
+| `DerivedReaders` | default | Undeclared readers consuming a `Derived` value. |
+| `UnreachedMethods` | opt-in | Package methods never compiled during `workload` or `PriorRun()`. |
+| `UnreadWaits` | opt-in | Discarded `fetch` or task `wait` calls, or unawaited tasks. |
+
+### Types and inference
+
+| Check | Mode | Flags |
+|---|---|---|
+| `AbstractFields` | default | Struct fields with abstract types, element types, or union members (`allowed`). |
+| `OpenReturns` | default | Declared container return types missing type parameters (such as `::Vector`). |
+| `BoxedCaptures` | default | Closures boxing a captured local variable. |
+| `TypeBranches` | default | Runtime `isa` checks on specialized parameters or multi-branch type-test chains. |
+| `UnboundTypeParameters` | default | Methods that leave a `where` parameter unbound on some calls and read it. |
+| `MethodAmbiguities` | opt-in | Ambiguous method pairs scoped to the package, `Base`, `Core`, and transitive dependencies. |
+| `OptAnalysis` | opt-in | Listed entry calls whose inferred code hits runtime dispatch or a boxed local. |
+| `InferredCalls` | opt-in | Calls matching no method at inferred types, or discarded pure non-throwing calls. |
+| `SpecializationBudget` | opt-in | Definitions compiled at more than `limit` (default 6) distinct signatures under a workload. |
+| `UnionTupleSignatures` | opt-in | Tuple parameters admitting `max_combinations` (default 8) or more concrete specializations. |
+| `OpenAssertions` | opt-in | Type assertions missing parameters on parametric concrete types (such as `::Vector`). |
+| `UntypedValues` | opt-in | Untyped empty literals (`[]`, `Dict()`, `Set()`, `IdDict()`). |
+| `WrittenAny` | opt-in | Explicit `Any` written outside quoted code. |
+| `StringPayloads` | opt-in | `Dict{String,V}` types with non-`String` values. |
+| `UntypedTaskResults` | opt-in | `fetch` or `asyncmap` results read without a type assertion. |
+| `UntypedParses` | opt-in | `JSON.parse` or `JSON.parsefile` calls with no target type. |
+| `UntypedInvokelatest` | opt-in | `Base.invokelatest` results read without a type assertion. |
+| `UntypedNospecializeCalls` | opt-in | Calls to `@nospecialize` parameters read without a type assertion. |
+| `DynamicNamedTuples` | opt-in | One-argument `NamedTuple(itr)` results read without a type assertion. |
+| `NamedTupleFields` | opt-in | Concrete struct fields storing a `NamedTuple`. |
+| `ClosureArguments` | opt-in | Closures passed to configured tag-sensitive callees (such as `ForwardDiff.derivative`). |
+| `ClosureNamedTuples` | opt-in | Named tuples holding closures that escape their local scope. |
+| `GeneratorTuples` | opt-in | `Tuple(gen)` calls whose length inference cannot determine. |
+| `ZeroAllocs` | ext (`AllocCheck`) | Listed entry calls whose LLVM IR allocates or dynamically dispatches. |
+| `JETCalls` | ext (`JET`) | Listed entry calls with inference errors from `JET.report_call`. |
+
+### Code shapes and mutation
+
+| Check | Mode | Flags |
+|---|---|---|
+| `TupleReturns` | default | Functions returning bare tuples of three or more elements. |
+| `TupleIterations` | default | `Iterators.flatten` over a `Tuple` or `NamedTuple`. |
+| `PairwiseConcat` | default | Quadratic `reduce(vcat/hcat, ...; init)` or `foldl`/`foldr` concatenation. |
+| `ConstantKeyNamedTuples` | default | `NamedTuple(...)` built from a comprehension with a constant key. |
+| `CartesianBreaks` | default | `break` inside multi-iterator `for a in A, b in B` loops. |
+| `StorageOverloads` | default | Identical methods duplicated across multiple array storage types. |
+| `SplitRecords` | default | Parallel array arguments grown together instead of one struct. |
+| `ExpressionClones` | default | Duplicated expressions or statement blocks across methods. |
+| `LiteralTableClones` | default | Constant literal tables copied from `src/` into entry scripts. |
+| `GeneratorReturns` | opt-in | Top-level functions returning a generator directly. |
+| `MutableStructs` | opt-in | Concrete `mutable struct` definitions. |
+| `MutableGlobals` | opt-in | Non-`const` module bindings. |
+| `SameFields` | opt-in | Multiple concrete structs declaring the same set of two or more fields. |
+
+## Workloads, derived values, and extensions
+
+**Workloads (`PriorRun`, `UnreachedMethods`, `SpecializationBudget`).** Pass `workload = () -> MyPackage.main()` to run code before method-table checks, or `workload = PriorRun()` at the end of `test/runtests.jl` to inspect what the test suite already compiled (including test-loaded extensions). Passing `entries = ((MyPackage.solve, Tuple{Model}),)` also counts methods reachable in the static call graph.
+
+**Derived values (`Derived`).** Pass `derived = (Derived(build_mesh; key = mesh_key, cache = :meshes, readers = (solve,)),)` to enforce a single producer (`OneProducer`), unique cache keys (`CacheKeys`), cached callers (`CachedCalls`), and declared readers (`DerivedReaders`).
+
+**Optional extensions (`AllocCheck`, `JET`).** Load the package first so its extension activates, then add the check to `checks`:
 
 ```julia
-ArchCheck.gate(MyPackage;
-    checks = (ArchCheck.CHECKS..., UnreachedMethods()),
-    workload = PriorRun())
+using AllocCheck, JET
+ArchCheck.gate(MyPackage; checks = (
+    ArchCheck.CHECKS...,
+    ZeroAllocs(((MyPackage.step, Tuple{Vector{Float64}}),)),
+    JETCalls(((MyPackage.solve, Tuple{MyPackage.Model}),)),
+))
 ```
-
-`PriorRun()` runs nothing extra and inspects the methods already compiled during the test run, including extensions loaded only by tests. Passing `entries` also counts methods reachable in the static method graph.
 
 ## Writing a check
 
-Subtype `Check`, implement `ArchCheck.kinds` and `ArchCheck.run`, and pass the instance through `checks`. `run` receives a `Context` holding the shared `SourceIndex` (`ctx.index`), loaded modules, and workload observations. Call `ArchCheck.run(check, Context(MyPackage))` to run a single check directly; treat `Context` fields as internal to ArchCheck.
+Subtype `Check`, implement `ArchCheck.kinds` and `ArchCheck.run(check, ctx)`, and pass it in `checks`. Call `ArchCheck.run(check, Context(MyPackage))` to run one check on its own.
