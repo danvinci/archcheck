@@ -315,3 +315,31 @@ end
     missing_isa[1] = Expr(:call, isa_ref, missing, Int)
     @test isnothing(declared_type_ref(missing_isa))
 end
+
+@testset "mixed-branch string(x) stays fixed-bound and caches widened queries" begin
+    pkg = load_package("WidenedStringPkg", """
+    struct Box
+        value::Int   # stored count
+    end
+    make_box(x) = Box(x)
+    function label_field(flag, x::Int)
+        if flag
+            x = make_box(1)
+        end
+        string(x).foo
+    end
+    """)
+    ctx = case_context(pkg)
+    shared = getfield(ArchCheck, :read_shared)(ctx.mods, ctx.recorded, ctx.structs)
+    file = only(ctx.index.files)
+    walked = getfield(ArchCheck, :field_reads)(file.tree, file.scan, pkg.pkg, shared.project, shared.structs,
+        shared.inferred, shared.declared, shared.steps)
+    @test isempty(walked.undeclared)
+    @test any(read -> read.type === String && read.field === :foo, walked.reads)
+    cached = @lock shared.inferred get(shared.inferred[], (string, Tuple{Any}, false), nothing)
+    @test cached === AbstractString
+    cached_fn = getfield(ArchCheck, :cached_return_type)
+    known_fn = getfield(ArchCheck, :known_inferred_type)
+    @test cached_fn(shared.inferred, Int, Tuple{Any}) === Int
+    @test isnothing(known_fn(shared, Int, Tuple{Any}))
+end

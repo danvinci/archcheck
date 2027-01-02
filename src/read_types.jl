@@ -157,8 +157,8 @@ end
 # Names typed within one scope: each binding's declared type, or its value's type deferred to a read
 const ScopeTypes = IdDict{TypeKey,Union{Type,Deferred}}
 
-# What inference gave for each outside (callee, signature) a run asked about; keyed by identity
-const InferredTypes = IdDict{Tuple{Any,Any},Union{Nothing,DataType}}
+# Cached outside inference results keyed by (callee, signature, is_capped) so capped and widened queries stay distinct
+const InferredTypes = IdDict{Tuple{Any,Any,Bool},Any}
 
 # What declared-return lookup found for each package (callee, signature) a run asked about; keyed by identity
 const DeclaredResult = Union{Nothing,Type,NoStructReturn,UndeclaredCall}
@@ -887,27 +887,35 @@ Base.@nospecializeinfer function known_declared_result(
     kept_answer!(state.declared, key, found)
 end
 
-# The one concrete type Julia infers for calling an outside function f with these argument types; nothing otherwise
-Base.@nospecializeinfer function inferred_type(
+# Raw type inference gives for (f, signature), cached once per run
+Base.@nospecializeinfer function cached_return_type(
+    inferred::Lockable,
     @nospecialize(f),
     @nospecialize(signature),
 )
-    matches = methods(f, signature)
-    (isempty(matches) || length(matches) > INFERENCE_METHODS_MAX) && return nothing
-    result = inferred_return_type(f, signature)
-    concrete_type(result)
+    key = (f, signature, false)
+    asked, held = held_answer(inferred, key)
+    asked && return held
+    raw = inferred_return_type(f, signature)
+    kept_answer!(inferred, key, raw)
 end
 
-# The inferred concrete type, asked of inference once per outside callee and signature in a run
+# The inferred concrete type within `INFERENCE_METHODS_MAX`, cached once per outside callee and signature in a run
 Base.@nospecializeinfer function known_inferred_type(
     state,
     @nospecialize(f),
     @nospecialize(signature),
 )
-    key = (f, signature)
+    key = (f, signature, true)
     asked, held = held_answer(state.inferred, key)
     asked && return held
-    found = inferred_type(f, signature)
+    matches = methods(f, signature)
+    found = if isempty(matches) || length(matches) > INFERENCE_METHODS_MAX
+        nothing
+    else
+        raw = cached_return_type(state.inferred, f, signature)
+        concrete_type(raw)
+    end
     kept_answer!(state.inferred, key, found)
 end
 
@@ -985,7 +993,7 @@ function inferred_result(state, scope, @nospecialize(f), operands)
     isnothing(typed) && return collected.undeclared
     isempty(collected.mixed) && return typed
     widened = call_query(f, collected.widened, collected.widened_named)
-    bound = inferred_return_type(widened.callee, widened.signature)
+    bound = cached_return_type(state.inferred, widened.callee, widened.signature)
     is_fixed_bound(bound, state.structs) ? typed : merged_outcome(typed, collected.mixed)
 end
 
@@ -1052,27 +1060,27 @@ end
 # The element a loop over a collection binds, beside the collection's undeclared calls
 function iterated_element(state, @nospecialize(collection))
     outcome = resolved(state, collection)
-    element = element_type(state.steps, typed_part(outcome))
+    element = element_type(state.steps, state.inferred, typed_part(outcome))
     merged_outcome(element, undeclared_calls(outcome))
 end
 
 # The one element type iteration infers for a collection type; nothing when it is unknown or changes between steps
-function element_type(steps, @nospecialize(collection_type))
+function element_type(steps, inferred, @nospecialize(collection_type))
     (isnothing(collection_type) || has_free_variables(collection_type)) && return nothing
     first_signature = Tuple{collection_type}
-    first_step = iterate_step(steps, first_signature)
+    first_step = iterate_step(steps, inferred, first_signature)
     isnothing(first_step) && return nothing
     step_state = fieldtype(first_step, 2)
     next_signature = Tuple{collection_type, step_state}
-    next_step = iterate_step(steps, next_signature)
+    next_step = iterate_step(steps, inferred, next_signature)
     next_step == first_step || return nothing
     element = fieldtype(first_step, 1)
     element === Any ? nothing : element
 end
 
 # The (element, state) tuple type an `iterate` call infers when the call does not end the loop
-function computed_iterate_step(signature)
-    stepped = inferred_return_type(iterate, signature)
+function computed_iterate_step(inferred, signature)
+    stepped = cached_return_type(inferred, iterate, signature)
     narrowed = typeintersect(stepped, Tuple{Any,Any})
     is_pair = narrowed isa DataType && fieldcount(narrowed) == 2
     is_pair && return narrowed
@@ -1080,10 +1088,10 @@ function computed_iterate_step(signature)
 end
 
 # One signature's step, kept for the rest of the run that owns `steps`
-function iterate_step(steps, signature)
+function iterate_step(steps, inferred, signature)
     asked, held = held_answer(steps, signature)
     asked && return held
-    step = computed_iterate_step(signature)
+    step = computed_iterate_step(inferred, signature)
     kept_answer!(steps, signature, step)
 end
 
