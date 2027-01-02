@@ -45,10 +45,12 @@ end
 function submodules(mod::Module)
     found = Module[]
     for name in names(mod; all = true)
+        is_generated_name(name) && continue
         isdefined(mod, name) || continue
         value = getfield(mod, name)
         value isa Module || continue
-        value !== mod && parentmodule(value) === mod && push!(found, value)
+        is_direct = value !== mod && parentmodule(value) === mod
+        is_direct && name === nameof(value) && push!(found, value)
     end
     found
 end

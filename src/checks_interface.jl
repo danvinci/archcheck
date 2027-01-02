@@ -328,7 +328,7 @@ function check_declared_modules(index::SourceIndex)
     findings
 end
 
-# The concrete type a module binds under `name`; nothing for any other binding.
+# The concrete non-generated type a module owns and binds under its own `name`; nothing for any other binding
 function concrete_type_named(home::Module, name::Symbol)
     name === nameof(home) && return nothing
     is_generated_name(name) && return nothing
@@ -337,7 +337,8 @@ function concrete_type_named(home::Module, name::Symbol)
     unwrapped = declared_datatype(bound)
     isnothing(unwrapped) && return nothing
     isabstracttype(unwrapped) && return nothing
-    unwrapped
+    is_own = bound === unwrapped.name.wrapper && name === nameof(unwrapped) && parentmodule(unwrapped) === home
+    is_own ? unwrapped : nothing
 end
 
 # The members of a family that are subtypes of `super`, all or those an alias tying parameters together admits;
@@ -361,27 +362,26 @@ end
 function check_reader_set(mods, @nospecialize(super::Type), @nospecialize(required);
                           sites = Dict{Tuple{Symbol,Symbol},Tuple{String,Int}}())
     findings = Finding[]
-    seen = Base.IdSet{Type}()
-    for home in mods, name in names(home; all = true)
-        unwrapped = concrete_type_named(home, name)
-        isnothing(unwrapped) && continue
-        family = unwrapped.name.wrapper
-        family == super && continue
-        family in seen && continue
-        members = members_under(family, super)
-        isnothing(members) && continue
-        push!(seen, family)
-        owner = module_key(parentmodule(unwrapped))
-        type_name = nameof(unwrapped)
-        file, line = site_of(sites, owner, type_name, ("", 0))
-        for (reader, extras) in required
-            has_matching_method(reader, members, extras) && continue
-            reader_name = nameof(reader)
-            symbol = "$(type_name).$(reader_name)"
-            detail = "the type answers no method matching this reader"
-            evidence = [:reader => string(reader_name)]
-            found = Finding(owner, :reader_set, file, symbol, line, detail, evidence)
-            push!(findings, found)
+    for home in mods
+        owner = module_key(home)
+        for name in names(home; all = true)
+            unwrapped = concrete_type_named(home, name)
+            isnothing(unwrapped) && continue
+            family = unwrapped.name.wrapper
+            family == super && continue
+            members = members_under(family, super)
+            isnothing(members) && continue
+            type_name = name
+            file, line = site_of(sites, owner, type_name, ("", 0))
+            for (reader, extras) in required
+                has_matching_method(reader, members, extras) && continue
+                reader_name = nameof(reader)
+                symbol = "$(type_name).$(reader_name)"
+                detail = "the type answers no method matching this reader"
+                evidence = [:reader => string(reader_name)]
+                found = Finding(owner, :reader_set, file, symbol, line, detail, evidence)
+                push!(findings, found)
+            end
         end
     end
     findings

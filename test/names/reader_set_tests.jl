@@ -112,3 +112,18 @@ end
     found = ArchCheck.run(check, case_context(KEYED_READER))
     @test [f.symbol for f in found] == ["Sheet.holds"]
 end
+
+const FOREIGN_ALIAS_READER = load_package("ForeignAliasReader", """
+const ForeignAlias = Vector{Int}
+const ClosureAlias = typeof(() -> 1)
+describe(x) = x
+""")
+
+@testset "ReaderSet ignores aliases to foreign types and generated closure types" begin
+    ctx = case_context(FOREIGN_ALIAS_READER)
+    describe = FOREIGN_ALIAS_READER.pkg.describe
+    foreign_found = ArchCheck.run(ReaderSet(AbstractVector, ((describe, Tuple{Int}),)), ctx)
+    @test isempty(foreign_found)
+    closure_found = ArchCheck.run(ReaderSet(Function, ((describe, Tuple{Int}),)), ctx)
+    @test isempty(closure_found)
+end

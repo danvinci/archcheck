@@ -20,3 +20,16 @@
     @test ring.kind === :reader_set
     @test ev(ring, :reader) == "perimeter"
 end
+
+const ALIASED_SUBMODULE = load_package("AliasedSubmodule", """
+Core.eval(@__MODULE__, :(module Inner end))
+const AInnerAlias = Inner
+const InnerAlias = Inner
+""")
+
+@testset "a module alias does not emit duplicate unranked_module findings" begin
+    ctx = case_context(ALIASED_SUBMODULE)
+    found = ArchCheck.run(Corpus(), ctx)
+    unranked = [(f.mod, f.symbol) for f in found if f.kind === :unranked_module]
+    @test unranked == [(:AliasedSubmodule, "Inner")]
+end
