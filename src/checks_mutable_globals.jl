@@ -82,14 +82,23 @@ end
 function push_cell_constant!(findings, index::SourceIndex, mod::Module, owner::Symbol, name::Symbol)
     value = getglobal(mod, name)
     stored = typeof(value)
-    cells = filter(cell -> holds_type(stored, cell), REFERENCE_CELLS)
-    isempty(cells) && return findings
+    held_names = nothing
+    for cell in REFERENCE_CELLS
+        holds_type(stored, cell) || continue
+        label = type_text(cell)
+        if isnothing(held_names)
+            held_names = String[label]
+        else
+            push!(held_names, label)
+        end
+    end
+    isnothing(held_names) && return findings
     site = const_site(index, owner, name)
     if isempty(first(site))
         site = module_site(mod, index.repo)
     end
     file, line = site
-    held_text = join(map(type_text, cells), " ")
+    held_text = join(held_names, " ")
     evidence = Pair{Symbol,String}[:type => type_text(stored), :holds => held_text]
     detail = "constant holds a reference cell"
     finding = Finding(owner, :mutable_global, file, string(name), line, detail, evidence)

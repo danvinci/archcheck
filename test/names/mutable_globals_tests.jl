@@ -89,3 +89,20 @@ end
     @test_throws ArgumentError MutableGlobals(pkg.Sub, pkg.Sub)
     @test_throws ArgumentError ArchCheck.run(MutableGlobals(Base), ctx)
 end
+
+const MANY_GLOBAL_TYPES = load_package("ManyGlobalTypes", join([
+    "struct Val$index; value::Int; end\nconst CONST_$index = Val$index($index)"
+    for index in 1:20
+], "\n") * "\nconst PAIR_CELLS = (Ref(1), Threads.Atomic{Int}(0))\n")
+
+@testset "MutableGlobals keeps holds_type specializations bounded across distinct constant types" begin
+    ctx = case_context(MANY_GLOBAL_TYPES)
+    found = ArchCheck.run(MutableGlobals(), ctx)
+    @test evidence_rows(found, :holds) == [(:mutable_global, "PAIR_CELLS", "Base.RefValue Base.Threads.Atomic")]
+    holds_type = getfield(ArchCheck, :holds_type)
+    method_instances = getfield(ArchCheck, :method_instances)
+    holds_methods = methods(holds_type)
+    counts = [length(method_instances(method)) for method in holds_methods]
+    spec_count = sum(counts)
+    @test spec_count <= 12
+end

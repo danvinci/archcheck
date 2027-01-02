@@ -17,16 +17,15 @@ end
 
 kinds(::TakerAllowlist) = (:unlisted_taker => :advisory, :stale_allowance => :error)
 
-takes_type(@nospecialize(argument::TypeVar), @nospecialize(closed)) = takes_type(argument.ub, closed)
-
-takes_type(@nospecialize(argument::Core.TypeofVararg), @nospecialize(closed)) = takes_type(argument.T, closed)
-
-function takes_type(@nospecialize(argument::Union), @nospecialize(closed))
-    members = union_members(argument)
-    any(member -> takes_type(member, closed), members)
-end
-
-function takes_type(@nospecialize(argument), @nospecialize(closed))
+Base.@nospecializeinfer function takes_type(@nospecialize(argument), @nospecialize(closed))
+    argument isa TypeVar && return takes_type(argument.ub, closed)
+    argument isa Core.TypeofVararg && return takes_type(argument.T, closed)
+    if argument isa Union
+        for member in union_members(argument)
+            takes_type(member, closed) && return true
+        end
+        return false
+    end
     argument isa Type || return false
     argument === Union{} && return false
     argument <: closed
