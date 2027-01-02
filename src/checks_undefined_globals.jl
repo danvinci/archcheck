@@ -68,12 +68,6 @@ end
 
 collect_global_refs!(_out::Vector{GlobalRef}, @nospecialize(::Any)) = nothing
 
-function method_lowered(method::Method)
-    isdefined(method, :source) || return nothing
-    lowered = Base.uncompressed_ast(method)
-    lowered isa Core.CodeInfo ? lowered : nothing
-end
-
 function collect_method_refs!(refs::Vector{GlobalRef}, guarded::Set{Tuple{Module,Symbol}}, code::Vector{Any})
     empty!(refs)
     empty!(guarded)
@@ -91,7 +85,7 @@ function check_undefined_globals(defined::Vector{Method}, modules::Set{Module}; 
     refs = GlobalRef[]
     guarded = Set{Tuple{Module,Symbol}}()
     for method in defined
-        lowered = method_lowered(method)
+        lowered = lowered_code(method)
         isnothing(lowered) && continue
         collect_method_refs!(refs, guarded, lowered.code)
         for ref in refs

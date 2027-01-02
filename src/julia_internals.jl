@@ -42,7 +42,8 @@ end
 
 """The DataType a type names under its where-clauses, its variables free; nothing for a union, `Union{}`, a type
 variable or a value that is no type. Each `UnionAll` holds the type its where-clause binds in `body`."""
-function declared_datatype(@nospecialize(type))
+function declared_datatype end
+Base.@nospecializeinfer function declared_datatype(@nospecialize(type))
     type isa Type || return nothing
     body = type
     while body isa UnionAll
@@ -93,7 +94,10 @@ end
 
 """Each member type a union holds; a type that is no union is its own one member. `Base.uniontypes` flattens nested
 unions."""
-union_members(@nospecialize(type)) = Base.uniontypes(type)
+function union_members end
+Base.@nospecializeinfer function union_members(@nospecialize(type))
+    Base.uniontypes(type)
+end
 
 """Whether a type holds a type variable no where-clause inside it binds; such a type names no values of its own.
 `Base.has_free_typevars` walks the type's parameters for one."""
@@ -333,14 +337,20 @@ end
 # `Base.kwarg_decl` lists the keywords a method declares, read from the keyword sorter lowering made for it.
 declares_keywords(method::Method) = !isempty(Base.kwarg_decl(method))
 
+"""The lowered `Core.CodeInfo` of `method`, or nothing when `method` holds no source"""
+function lowered_code(method::Method)::Union{Nothing,Core.CodeInfo}
+    isdefined(method, :source) || return nothing
+    lowered = Base.uncompressed_ir(method)
+    lowered isa Core.CodeInfo ? lowered : nothing
+end
+
 "The keyword-body function of a method declaring keywords, falling back to its lowered literal body closure"
 function body_function(method::Method)
     declares_keywords(method) || return nothing
     found = Base.bodyfunction(method)
     isnothing(found) || return found
-    isdefined(method, :source) || return nothing
-    lowered = Base.uncompressed_ast(method)
-    lowered isa Core.CodeInfo || return nothing
+    lowered = lowered_code(method)
+    isnothing(lowered) && return nothing
     for stmt in lowered.code
         stmt isa Function && is_keyword_body_name(nameof(typeof(stmt))) && return stmt
     end
@@ -355,11 +365,11 @@ function lowered_methods(method::Method)
     lowered
 end
 
-# The basic block holding each statement of lowered code, cut by `Core.Compiler` wherever control can enter or leave
-function statement_blocks(code::Vector{Any})
-    graph = Core.Compiler.compute_basic_blocks(code)
-    [Core.Compiler.block_for_inst(graph, position) for position in eachindex(code)]
-end
+# Basic-block control-flow graph of lowered code, cut wherever control can enter or leave
+basic_blocks(code::Vector{Any}) = Core.Compiler.compute_basic_blocks(code)
+
+# Index of the basic block holding a statement position in a control-flow graph
+statement_block(cfg, position::Int) = Core.Compiler.block_for_inst(cfg, position)
 
 # Lowering names a keyword body `#name#kw_body#N` or `#name#kw_body#N#M` inside a struct block
 const KEYWORD_BODY = r"^#[^#]+#kw_body#[0-9]+(?:#[0-9]+)?$"
@@ -712,8 +722,8 @@ end
 
 # Subset of `indices` read via `:static_parameter` in `method`'s lowered IR; all of them when source is absent
 function read_static_parameters(method::Method, indices::Vector{Int})
-    isdefined(method, :source) || return copy(indices)
-    lowered = Base.uncompressed_ir(method)
+    lowered = lowered_code(method)
+    isnothing(lowered) && return copy(indices)
     candidates = BitSet(indices)
     used = BitSet()
     for stmt in lowered.code

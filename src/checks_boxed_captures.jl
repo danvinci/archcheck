@@ -8,9 +8,8 @@ has_box(@nospecialize(::Any)) = false
 # Lowering emits one box allocation per captured local it boxes. A `@generated` method holds no lowered body of
 # its own; its generator is a method of its own, read where it is defined.
 function count_boxes(method::Method)
-    isdefined(method, :source) || return 0
-    lowered = Base.uncompressed_ast(method)
-    lowered isa Core.CodeInfo || return 0
+    lowered = lowered_code(method)
+    isnothing(lowered) && return 0
     count(has_box, lowered.code)
 end
 

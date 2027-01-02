@@ -527,47 +527,137 @@ function is_global_ref(@nospecialize(expr), mod::Module, name::Symbol)
     expr isa GlobalRef && expr.mod === mod && expr.name === name
 end
 
-# Lowering's return-type assertion ending at `returned`: `slot = Core.typeassert(Base.convert(T, ...), T)`
-function return_type_ref(code::Vector{Any}, @nospecialize(returned))
-    returned isa Core.SSAValue || return nothing
-    idx = returned.id
-    (idx >= 3 && idx <= length(code)) || return nothing
-    slot = code[idx]
-    slot isa Core.SlotNumber || return nothing
-    assign = code[idx - 1]
-    assign isa Expr && assign.head === :(=) || return nothing
-    assign_args = assign.args
-    length(assign_args) == 2 && assign_args[1] == slot || return nothing
-    assert_call = assign_args[2]
+# Whether `stmt` assigns directly to `slot`
+function assigns_slot(@nospecialize(stmt), slot::Core.SlotNumber)
+    stmt isa Expr && stmt.head === :(=) || return false
+    assign_args = stmt.args
+    length(assign_args) == 2 && assign_args[1] === slot
+end
+
+# Latest assignment to `slot` scanning backward across `stop_pos:start_pos`, or nothing
+function last_slot_assignment_pos(code::Vector{Any}, start_pos::Int, stop_pos::Int, slot::Core.SlotNumber)
+    for pos in start_pos:-1:stop_pos
+        assigns_slot(code[pos], slot) && return pos
+    end
+    nothing
+end
+
+# The type reference of `slot = Core.typeassert(Base.convert(T, ...), T)` at `assign_pos`
+function asserted_convert_type_ref(code::Vector{Any}, assign_pos::Int)
+    assign_expr = code[assign_pos]::Expr
+    assert_call = assign_expr.args[2]
     assert_call isa Expr && assert_call.head === :call || return nothing
     assert_args = assert_call.args
     length(assert_args) == 3 || return nothing
     is_global_ref(assert_args[1], Core, :typeassert) || return nothing
-    convert_ssa = Core.SSAValue(idx - 2)
-    assert_args[2] == convert_ssa || return nothing
+    convert_ref = assert_args[2]
+    convert_ref isa Core.SSAValue || return nothing
+    convert_idx = convert_ref.id
+    1 <= convert_idx < assign_pos || return nothing
     type_ref = assert_args[3]
-    convert_call = code[idx - 2]
+    (isnothing(type_ref) || type_ref isa Core.SlotNumber) && return nothing
+    convert_call = code[convert_idx]
     convert_call isa Expr && convert_call.head === :call || return nothing
     convert_args = convert_call.args
     length(convert_args) == 3 || return nothing
     is_global_ref(convert_args[1], Base, :convert) || return nothing
-    convert_args[2] == type_ref || return nothing
+    isequal(convert_args[2], type_ref) || return nothing
     type_ref
+end
+
+# Type reference proven on the fallthrough branch of `Core.isa(slot, T)` with `slot` unwritten until `term_pos`
+function cond_isa_type_ref(code::Vector{Any}, start_pos::Int, cond_pos::Int, slot::Core.SlotNumber, term_pos::Int)
+    start_pos <= cond_pos < term_pos || return nothing
+    isa_call = code[cond_pos]
+    isa_call isa Expr && isa_call.head === :call || return nothing
+    isa_args = isa_call.args
+    length(isa_args) == 3 || return nothing
+    is_global_ref(isa_args[1], Core, :isa) || return nothing
+    subject = isa_args[2]
+    read_pos = if subject === slot
+        cond_pos
+    elseif subject isa Core.SSAValue
+        subject_idx = subject.id
+        start_pos <= subject_idx < cond_pos || return nothing
+        code[subject_idx] === slot || return nothing
+        subject_idx
+    else
+        return nothing
+    end
+    type_ref = isa_args[3]
+    (isnothing(type_ref) || type_ref isa Core.SlotNumber) && return nothing
+    isnothing(last_slot_assignment_pos(code, term_pos, read_pos + 1, slot)) || return nothing
+    type_ref
+end
+
+# Type reference proven on fallthrough `pred_id -> target_id` when `pred_id` ends in `GotoIfNot` over `Core.isa`
+function isa_edge_type_ref(code::Vector{Any}, cfg, pred_id::Int, target_id::Int, slot::Core.SlotNumber)
+    pred_id + 1 == target_id || return nothing
+    block = cfg.blocks[pred_id]
+    isempty(block.stmts) && return nothing
+    length(block.succs) == 2 || return nothing
+    term_pos = last(block.stmts)
+    term = code[term_pos]
+    term isa Core.GotoIfNot && term.cond isa Core.SSAValue || return nothing
+    cond_isa_type_ref(code, first(block.stmts), term.cond.id, slot, term_pos)
+end
+
+# Type reference guaranteed for `slot` arriving at `target_id` from predecessor `pred_id` (0 or 1 pass-through hop)
+function pred_type_ref(code::Vector{Any}, cfg, pred_id::Int, target_id::Int, slot::Core.SlotNumber)
+    isa_ref = isa_edge_type_ref(code, cfg, pred_id, target_id, slot)
+    isnothing(isa_ref) || return isa_ref
+    block = cfg.blocks[pred_id]
+    isempty(block.stmts) && return nothing
+    assign_pos = last_slot_assignment_pos(code, last(block.stmts), first(block.stmts), slot)
+    isnothing(assign_pos) || return asserted_convert_type_ref(code, assign_pos)
+    length(block.preds) == 1 || return nothing
+    guard_id = first(block.preds)
+    guard_id == 0 && return nothing
+    isa_edge_type_ref(code, cfg, guard_id, pred_id, slot)
+end
+
+# Return-type reference proven for `slot` read at `idx` from its block or agreeing predecessors
+function return_type_ref(code::Vector{Any}, idx::Int, slot::Core.SlotNumber, cfg)
+    block_id = statement_block(cfg, idx)
+    block = cfg.blocks[block_id]
+    assign_pos = last_slot_assignment_pos(code, idx - 1, first(block.stmts), slot)
+    isnothing(assign_pos) || return asserted_convert_type_ref(code, assign_pos)
+    isempty(block.preds) && return nothing
+    found = nothing
+    for pred_id in block.preds
+        pred_id == 0 && return nothing
+        ref = pred_type_ref(code, cfg, pred_id, block_id, slot)
+        isnothing(ref) && return nothing
+        if isnothing(found)
+            found = ref
+        elseif !isequal(found, ref)
+            return nothing
+        end
+    end
+    found
 end
 
 # The declared return type reference shared by every return in lowered `code`; nothing when any return lacks one
 function declared_type_ref(code::Vector{Any})
     found = nothing
     has_return = false
+    cfg = nothing
     for stmt in code
         stmt isa Core.ReturnNode || continue
         isdefined(stmt, :val) || continue
         has_return = true
-        ref = return_type_ref(code, stmt.val)
+        returned = stmt.val
+        returned isa Core.SSAValue || return nothing
+        idx = returned.id
+        1 <= idx <= length(code) || return nothing
+        slot = code[idx]
+        slot isa Core.SlotNumber || return nothing
+        isnothing(cfg) && (cfg = basic_blocks(code))
+        ref = return_type_ref(code, idx, slot, cfg)
         isnothing(ref) && return nothing
         if isnothing(found)
             found = ref
-        elseif found != ref
+        elseif !isequal(found, ref)
             return nothing
         end
     end
@@ -648,9 +738,8 @@ function method_body_code(method::Method)
             target = first(body_methods)
         end
     end
-    isdefined(target, :source) || return nothing
-    lowered = Base.uncompressed_ast(target)
-    lowered isa Core.CodeInfo ? lowered.code : nothing
+    lowered = lowered_code(target)
+    isnothing(lowered) ? nothing : lowered.code
 end
 
 # Sole return call expression of a default-argument forwarder (`_1(_2, ..., defaults...)`) to a same-site sibling
@@ -668,12 +757,12 @@ function forwarded_sibling_method(method::Method, code::Vector{Any}, @nospeciali
     call isa Expr && call.head === :call || return nothing
     args = call.args
     isempty(args) && return nothing
-    args[1] == Core.SlotNumber(1) || return nothing
+    args[1] === Core.SlotNumber(1) || return nothing
     call_arity = length(args)
     call_arity > Int(method.nargs) || return nothing
     for index in 2:Int(method.nargs)
         slot = Core.SlotNumber(index)
-        args[index] == slot || return nothing
+        args[index] === slot || return nothing
     end
     for target in methods(fn)
         target === method && continue

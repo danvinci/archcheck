@@ -272,3 +272,46 @@ end
     @test !has_foreign(shared.structs, :FnOnlyModule, shared.key_of)
     @test is_fixed(Function, shared.structs)
 end
+
+@testset "declared_type_ref handles non-adjacent SSA offsets, clobbered slots, and missing operands" begin
+    declared_type_ref = getfield(ArchCheck, :declared_type_ref)
+    slot_number = getfield(Core, :SlotNumber)
+    ssa_value = getfield(Core, :SSAValue)
+    return_node = getfield(Core, :ReturnNode)
+    goto_if_not = getfield(Core, :GotoIfNot)
+    span_ref = GlobalRef(DECLARED_RETURNS_PKG.pkg.Low, :Span)
+    convert_ref = GlobalRef(Base, :convert)
+    typeassert_ref = GlobalRef(Core, :typeassert)
+    isa_ref = GlobalRef(Core, :isa)
+    slot = slot_number(2)
+    clobber = Expr(:(=), slot, slot_number(3))
+    convert_expr = Expr(:call, convert_ref, span_ref, slot)
+    assert_call = Expr(:call, typeassert_ref, ssa_value(1), span_ref)
+    assert_assign = Expr(:(=), slot, assert_call)
+    ret_five = return_node(ssa_value(5))
+    non_adjacent = Any[convert_expr, nothing, assert_assign, nothing, slot, ret_five]
+    @test declared_type_ref(non_adjacent) == span_ref
+    clobbered_assert = Any[convert_expr, nothing, assert_assign, clobber, slot, ret_five]
+    @test isnothing(declared_type_ref(clobbered_assert))
+    branch_assert_call = Expr(:call, typeassert_ref, ssa_value(6), span_ref)
+    branch_assert = Expr(:(=), slot, branch_assert_call)
+    isa_check = Expr(:call, isa_ref, slot, span_ref)
+    guarded_isa = Any[
+        isa_check,
+        nothing,
+        goto_if_not(ssa_value(1), 6),
+        slot,
+        return_node(ssa_value(4)),
+        convert_expr,
+        branch_assert,
+        slot,
+        return_node(ssa_value(8)),
+    ]
+    @test declared_type_ref(guarded_isa) == span_ref
+    clobbered_isa = copy(guarded_isa)
+    clobbered_isa[2] = clobber
+    @test isnothing(declared_type_ref(clobbered_isa))
+    missing_isa = copy(guarded_isa)
+    missing_isa[1] = Expr(:call, isa_ref, missing, Int)
+    @test isnothing(declared_type_ref(missing_isa))
+end

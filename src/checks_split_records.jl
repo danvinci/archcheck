@@ -25,7 +25,7 @@ end
 # The steps that grow each argument slot, in the order the code holds them
 function growth_steps(method::Method, code::Vector{Any})
     steps = [GrowthStep[] for _ in 1:Int(method.nargs)]
-    blocks = statement_blocks(code)
+    cfg = basic_blocks(code)
     for (position, statement) in enumerate(code)
         call = call_expression(statement)
         isnothing(call) && continue
@@ -34,7 +34,8 @@ function growth_steps(method::Method, code::Vector{Any})
         any(growth -> growth === grower, GROWTH_FUNCS) || continue
         slot = argument_slot(method, code, call.args[2])
         isnothing(slot) && continue
-        step = GrowthStep(blocks[position], nameof(grower), length(call.args) - 2)
+        block = statement_block(cfg, position)
+        step = GrowthStep(block, nameof(grower), length(call.args) - 2)
         push!(steps[slot], step)
     end
     steps
@@ -50,7 +51,7 @@ function check_split_records(defined::Vector{Method}, recorded::RecordedPaths)
     findings = Finding[]
     detail = "the method grows these arguments together"
     for method in defined
-        lowered = method_lowered(method)
+        lowered = lowered_code(method)
         isnothing(lowered) && continue
         steps = growth_steps(method, lowered.code)
         grown = findall(!isempty, steps)
