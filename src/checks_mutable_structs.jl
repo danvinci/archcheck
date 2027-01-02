@@ -24,8 +24,12 @@ function fields_holding_cells(body::DataType)
     # By position: a zip over `fieldnames` and `fieldtypes` compiles once per struct shape
     for position in 1:fieldcount(body)
         stored = fieldtype(body, position)
-        holds_cell = any(cell -> holds_type(stored, cell), REFERENCE_CELLS)
-        holds_cell && push!(found, fieldname(body, position))
+        for cell in REFERENCE_CELLS
+            if holds_type(stored, cell)
+                push!(found, fieldname(body, position))
+                break
+            end
+        end
     end
     found
 end
@@ -37,11 +41,12 @@ function run(@nospecialize(check::MutableStructs), ctx)
     findings = Finding[]
     for mod in in_scope
         owner = module_key(mod)
-        for (name, body) in own_structs(mod)
+        for body in ctx.structs[mod]
             cells = fields_holding_cells(body)
             is_mutable = ismutabletype(body)
             can_change = is_mutable || !isempty(cells)
             can_change || continue
+            name = nameof(body)
             file, line = site_of(ctx.sites, owner, name, ("", 0))
             n_fields = fieldcount(body)
             mutable_fields = count(position -> !isconst(body, position), 1:n_fields)

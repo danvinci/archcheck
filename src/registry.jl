@@ -7,6 +7,7 @@ struct Context{D<:Tuple}
     mods::Vector{Module}                    # loaded modules at every depth, root and extensions too, rank order
     sites::Dict{Tuple{Symbol,Symbol},Tuple{String,Int}}   # (module, def) -> path and line
     callgraphs::Dict{Symbol,CallGraph}      # per module, built from the index
+    structs::Dict{Module,Vector{DataType}}  # concrete structs each module defines, sorted by name
     defined::Vector{Method}                 # every live method the package's modules define, in source order
     added::Vector{Method}                   # live methods other modules add on functions the package owns
     nested::Vector{Method}                  # live methods an unranked direct child defines, in source order
@@ -33,11 +34,15 @@ function Context(index::SourceIndex, root::Module, mods; methods = nothing, @nos
     callgraphs = Dict(m => build_call_graph(index, m) for m in keys(index.rank))
     sites = def_sites(index)
     modules = package_modules(root, mods)
+    structs = Dict{Module,Vector{DataType}}()
+    for mod in modules
+        structs[mod] = own_structs(mod)
+    end
     census = read_methods(modules)
     lists = (census.defined, census.added, census.nested)
     recorded = recorded_paths(index.repo, lists)
-    Context(index, root, mods, sites, callgraphs, census.defined, census.added, census.nested, recorded, methods,
-            nothing, derived)
+    Context(index, root, mods, sites, callgraphs, structs, census.defined, census.added, census.nested, recorded,
+            methods, nothing, derived)
 end
 
 """What `gate` builds for `pkg`, so `run(check, Context(pkg))` runs one check without the gate. `entries` seed the method graph."""
@@ -62,8 +67,8 @@ end
 function Context(ctx::Context; observed::Observation, census::MethodCensus)
     lists = (census.defined, census.added, census.nested)
     recorded = recorded_paths(ctx.index.repo, lists)
-    Context(ctx.index, ctx.root, ctx.mods, ctx.sites, ctx.callgraphs, census.defined, census.added, census.nested,
-            recorded, ctx.methods, observed, ctx.derived)
+    Context(ctx.index, ctx.root, ctx.mods, ctx.sites, ctx.callgraphs, ctx.structs, census.defined, census.added,
+            census.nested, recorded, ctx.methods, observed, ctx.derived)
 end
 
 # The context with the calls between methods from `entries`; unchanged when none is declared. The walk makes a
@@ -76,8 +81,8 @@ function with_method_graph(@nospecialize(ctx::Context), @nospecialize(entries))
     if !isnothing(ctx.observed)
         add_compiled_edges!(methods, ctx.observed.specializations, project)
     end
-    Context(ctx.index, ctx.root, ctx.mods, ctx.sites, ctx.callgraphs, ctx.defined, ctx.added, ctx.nested, ctx.recorded,
-            methods, ctx.observed, ctx.derived)
+    Context(ctx.index, ctx.root, ctx.mods, ctx.sites, ctx.callgraphs, ctx.structs, ctx.defined, ctx.added,
+            ctx.nested, ctx.recorded, methods, ctx.observed, ctx.derived)
 end
 
 """A rule over a package: a subtype declares the findings it may emit and produces them, and names its stage when it reads a workload. A package passes its own through the `checks` keyword."""
@@ -348,7 +353,7 @@ end
 kinds(::DeclaredExtensions) = (:private_extension => :error,)
 
 # One walk types every field read, so both kinds come from it
-run(check::ForeignFields, ctx) = check_foreign_fields(ctx.index, ctx.mods, ctx.recorded; dirs = check.dirs)
+run(check::ForeignFields, ctx) = check_foreign_fields(ctx.index, ctx.mods, ctx.recorded, ctx.structs; dirs = check.dirs)
 kinds(::ForeignFields) = (:foreign_field => :advisory, :undeclared_return => :advisory)
 
 run(::TypeBranches, ctx) = check_type_branches(ctx.index, ctx.defined, ctx.recorded)

@@ -31,16 +31,15 @@ function contains_typevar(vars, var)
     false
 end
 
-holds_type(@nospecialize(stored::TypeVar), @nospecialize(held)) = holds_type(stored.ub, held)
-
-holds_type(@nospecialize(stored::Core.TypeofVararg), @nospecialize(held)) = holds_type(stored.T, held)
-
-function holds_type(@nospecialize(stored::Union), @nospecialize(held))
-    members = union_members(stored)
-    any(member -> holds_type(member, held), members)
-end
-
-function holds_type(@nospecialize(stored), @nospecialize(held))
+Base.@nospecializeinfer function holds_type(@nospecialize(stored), @nospecialize(held))
+    stored isa TypeVar && return holds_type(stored.ub, held)
+    stored isa Core.TypeofVararg && return holds_type(stored.T, held)
+    if stored isa Union
+        for member in union_members(stored)
+            holds_type(member, held) && return true
+        end
+        return false
+    end
     stored === Union{} && return false
     body = declared_datatype(stored)
     isnothing(body) && return false
@@ -78,13 +77,15 @@ function stale_holder_finding(holder::Core.TypeName, @nospecialize(held), sites)
     Finding(owner, :stale_allowance, file, symbol, line, detail, evidence)
 end
 
-function check_holders(mods, @nospecialize(held), allowed::Vector{Core.TypeName}, sites)
+function check_holders(mods, @nospecialize(held), allowed::Vector{Core.TypeName}, sites,
+                       structs::Dict{Module,Vector{DataType}})
     holding = Set{Core.TypeName}()
     findings = Finding[]
     for mod in mods
         owner = module_key(mod)
-        for (name, body) in own_structs(mod)
+        for body in structs[mod]
             is_allowed = body.name in allowed
+            name = nameof(body)
             # By position: a zip over `fieldnames` and `fieldtypes` compiles once per struct shape
             for position in 1:fieldcount(body)
                 stored = fieldtype(body, position)
@@ -109,7 +110,7 @@ function run(check::HolderAllowlist, ctx)
     modules = package_modules(ctx)
     findings = Finding[]
     for (held, allowed) in check.allowed
-        found = check_holders(modules, held, allowed, ctx.sites)
+        found = check_holders(modules, held, allowed, ctx.sites, ctx.structs)
         append!(findings, found)
     end
     findings

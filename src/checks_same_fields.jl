@@ -26,7 +26,7 @@ kinds(::SameFields) = (:same_fields => :advisory, :stale_allowance => :error)
 # The structs under each set of field names two or more of them share
 function same_field_groups(ctx)
     groups = Dict{Vector{Symbol},Set{Core.TypeName}}()
-    for mod in package_modules(ctx), (_, body) in own_structs(mod)
+    for mod in package_modules(ctx), body in ctx.structs[mod]
         fieldcount(body) >= 2 || continue
         fields = collect(fieldnames(body))
         members = get!(Set{Core.TypeName}, groups, sort!(fields))

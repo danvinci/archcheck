@@ -253,3 +253,22 @@ end
     found = ArchCheck.run(ForeignFields(), ctx)
     @test isempty(found)
 end
+
+const FN_ONLY_MODULE = load_package("FnOnlyModule", """
+module Helpers
+plain(x) = x + 1
+make_cb(k) = x -> x + k
+end
+""")
+
+@testset "a module holding only functions and closures owns no foreign structs" begin
+    ctx = case_context(FN_ONLY_MODULE)
+    @test isempty(ctx.structs[FN_ONLY_MODULE.pkg.Helpers])
+    read_shared = getfield(ArchCheck, :read_shared)
+    has_foreign = getfield(ArchCheck, :has_foreign_structs)
+    is_fixed = getfield(ArchCheck, :is_fixed_bound)
+    shared = read_shared(ctx.mods, ctx.recorded, ctx.structs)
+    @test isempty(shared.structs)
+    @test !has_foreign(shared.structs, :FnOnlyModule, shared.key_of)
+    @test is_fixed(Function, shared.structs)
+end

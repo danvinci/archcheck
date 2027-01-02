@@ -219,15 +219,14 @@ end
 function is_own_struct_name(mod::Module, name::Symbol, body::DataType)
     declared_type = getproperty(mod, name)
     family = body.name.wrapper
-    declared_type === family && name === nameof(family) && parentmodule(body) === mod
+    declared_type === family && name === nameof(body) && parentmodule(body) === mod
 end
 
 # Each concrete struct a module defines under its own name
 function own_structs(mod::Module)
-    found = Pair{Symbol,DataType}[]
+    found = DataType[]
     for (name, body) in struct_bindings(mod)
-        isabstracttype(body) && continue
-        is_own_struct_name(mod, name, body) && push!(found, name => body)
+        is_own_struct_name(mod, name, body) && push!(found, body)
     end
     found
 end

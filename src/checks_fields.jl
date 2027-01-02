@@ -665,16 +665,11 @@ function read_kind(S::DataType, field)
     hasfield(S, field) ? "field" : "property"
 end
 
-# The concrete structs the package's modules define, each once. A hashed set compiles its insert once per type.
-function package_structs(mods)
+# The concrete structs the given modules define, each once; a hashed set compiles its insert once per type
+function concrete_struct_set(structs::Dict{Module,Vector{DataType}}, mods)
     found = Base.IdSet{DataType}()
-    for mod in mods, name in names(mod; all = true)
-        isdefined(mod, name) || continue
-        value = getfield(mod, name)
-        body = declared_datatype(value)
-        isnothing(body) && continue
-        isabstracttype(body) && continue
-        parentmodule(body) === mod && push!(found, body)
+    for mod in mods, body in structs[mod]
+        push!(found, body)
     end
     found
 end
@@ -714,15 +709,15 @@ struct ReadShared{I,D,S}
     steps::S                         # iterate-step inference cache behind its lock
 end
 
-function read_shared(mods, recorded::RecordedPaths)
+function read_shared(mods, recorded::RecordedPaths, structs::Dict{Module,Vector{DataType}})
     by_key = Dict(module_key(M) => M for M in mods)
     key_of = Dict(M => module_key(M) for M in mods)
     project = Set{Module}(mods)
-    structs = package_structs(mods)
+    struct_set = concrete_struct_set(structs, mods)
     inferred = Lockable(InferredTypes())
     declared = Lockable(DeclaredTypes())
     steps = Lockable(IterateSteps())
-    ReadShared(by_key, key_of, project, structs, recorded, inferred, declared, steps)
+    ReadShared(by_key, key_of, project, struct_set, recorded, inferred, declared, steps)
 end
 
 # Earliest defining site among a call's undeclared matching methods, ordered by repo-relative path and line
@@ -836,8 +831,9 @@ function foreign_fields_unit(entry::EntryCode, shared::ReadShared)
 end
 
 # Each file and configured script read on its own task, sharing caches behind locks and one specialization
-function check_foreign_fields(index::SourceIndex, mods, recorded::RecordedPaths; dirs::Vector{String} = String[])
-    shared = read_shared(mods, recorded)
+function check_foreign_fields(index::SourceIndex, mods, recorded::RecordedPaths,
+                              structs::Dict{Module,Vector{DataType}}; dirs::Vector{String} = String[])
+    shared = read_shared(mods, recorded, structs)
     scripts = indexed_entry_scripts(index, dirs)
     units = Union{FileNode,EntryCode}[index.files; scripts]
     per_unit = ordered_results(foreign_fields_unit, Vector{Finding}, units, shared)

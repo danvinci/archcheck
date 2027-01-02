@@ -105,3 +105,20 @@ end
     @test_throws ArgumentError MutableStructs(pkg.Sub, pkg.Sub)
     @test_throws ArgumentError ArchCheck.run(MutableStructs(Base), ctx)
 end
+
+const MANY_MUTABLE_STRUCTS = load_package("ManyMutableStructs", join([
+    "struct Field$index; value::Int; end\nstruct Holder$index; item::Field$index; maybe::Union{Nothing,Field$index}; end"
+    for index in 1:20
+], "\n"))
+
+@testset "MutableStructs keeps holds_type specializations bounded across distinct struct types" begin
+    ctx = case_context(MANY_MUTABLE_STRUCTS)
+    found = ArchCheck.run(MutableStructs(), ctx)
+    @test isempty(found)
+    holds_type = getfield(ArchCheck, :holds_type)
+    method_instances = getfield(ArchCheck, :method_instances)
+    holds_methods = methods(holds_type)
+    counts = [length(method_instances(method)) for method in holds_methods]
+    spec_count = sum(counts)
+    @test spec_count <= 12
+end

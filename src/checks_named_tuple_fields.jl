@@ -9,35 +9,24 @@ NamedTupleFields(; allowed = ()) = NamedTupleFields(field_triples(allowed))
 
 kinds(::NamedTupleFields) = (:named_tuple_field => :advisory, :stale_allowance => :error)
 
-function contains_named_tuple(@nospecialize(stored::TypeVar), seen::Base.IdSet{Any})
-    stored in seen && return false
-    push!(seen, stored)
-    contains_named_tuple(stored.ub, seen)
-end
-
-function contains_named_tuple(@nospecialize(stored::Core.TypeofVararg), seen::Base.IdSet{Any})
-    stored in seen && return false
-    push!(seen, stored)
-    contains_named_tuple(stored.T, seen)
-end
-
-function contains_named_tuple(@nospecialize(stored::Union), seen::Base.IdSet{Any})
-    stored in seen && return false
-    push!(seen, stored)
-    members = union_members(stored)
-    any(member -> contains_named_tuple(member, seen), members)
-end
-
-function contains_named_tuple(@nospecialize(stored), seen::Base.IdSet{Any})
+Base.@nospecializeinfer function contains_named_tuple(@nospecialize(stored), seen::Base.IdSet{Any})
     stored === Union{} && return false
     stored in seen && return false
     push!(seen, stored)
+    stored isa TypeVar && return contains_named_tuple(stored.ub, seen)
+    stored isa Core.TypeofVararg && return contains_named_tuple(stored.T, seen)
+    if stored isa Union
+        for member in union_members(stored)
+            contains_named_tuple(member, seen) && return true
+        end
+        return false
+    end
     body = declared_datatype(stored)
     isnothing(body) && return false
     body <: NamedTuple && return true
     wrapper_vars = struct_typevars(body.name.wrapper)
     for parameter in body.parameters
-        is_default = parameter isa TypeVar && any(var -> var === parameter, wrapper_vars)
+        is_default = parameter isa TypeVar && parameter in wrapper_vars
         is_default && continue
         contains_named_tuple(parameter, seen) && return true
     end
@@ -51,7 +40,8 @@ function run(@nospecialize(check::NamedTupleFields), ctx)
     detail = "the field stores a NamedTuple"
     for mod in package_modules(ctx)
         owner = module_key(mod)
-        for (name, body) in own_structs(mod)
+        for body in ctx.structs[mod]
+            name = nameof(body)
             file, line = site_of(ctx.sites, owner, name, ("", 0))
             # By position: a zip over `fieldnames` and `fieldtypes` compiles once per struct shape
             for position in 1:fieldcount(body)

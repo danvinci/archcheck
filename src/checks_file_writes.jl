@@ -286,7 +286,7 @@ function run(@nospecialize(check::FileWrites), ctx)
     for prefix in check.exempt_dirs
         require_covered(ctx.index, scripts, prefix)
     end
-    shared = read_shared(ctx.mods, ctx.recorded)
+    shared = read_shared(ctx.mods, ctx.recorded, ctx.structs)
     stagers = Set{Symbol}(check.stagers)
     findings = Finding[]
     for file in ctx.index.files
